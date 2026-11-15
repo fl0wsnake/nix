@@ -1,14 +1,15 @@
 {
-  "lastChangelogVersion": "1.5.0",
+  "lastChangelogVersion": "1.5.2",
   "theme": "dark",
   "defaultProvider": "openrouter",
   "defaultModel": "z-ai/glm-5.2:free",
-  "defaultThinkingLevel": "medium",
+  "defaultThinkingLevel": "high",
   "outputPad": 0,
   "showHardwareCursor": false,
   "tuiMode": "regular",
   "packages": [
-    "npm:pi-toggle-skills"
+    "npm:pi-toggle-skills",
+    "npm:pi-web-search"
   ],
   "enabledModels": [
     "deepseek/deepseek-flash"

@@ -20,18 +20,7 @@ return {
       vim.keymap.set('', '<leader>gd', function() vim.cmd('GitGutterDiffOrig') end)
       vim.keymap.set('', '<s-a-cr>', '<Plug>(GitGutterPrevHunk)')
       vim.keymap.set('', '<a-cr>', '<Plug>(GitGutterNextHunk)')
-    end
+    end,
   },
-  {
-    "https://github.com/sindrets/diffview.nvim",
-    init = function()
-      require('diffview').setup {}
-      vim.keymap.set('', '<leader>gr', function()
-        vim.cmd('DiffviewOpen')
-        vim.fn.setreg("/", "")
-      end)
-      vim.keymap.set('', '<leader>gl', function() vim.cmd('DiffviewFileHistory %') end)
-      vim.keymap.set('', '<leader>gc', function() vim.cmd('DiffviewClose') end)
-    end
-  }
+  -- `diffview` conflicts with `gitgutter`. Diffview manually emits BufFilePre for panel buffers, and gitgutter assumes all rename events pair in one global sequence.
 }

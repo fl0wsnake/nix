@@ -13,7 +13,8 @@ case "$@" in
 'q' | 'C-q') xargs -I{} trash "{}" <<<"$imgs" && notify-send "Trashed $(wc -l <<<"$imgs") images" ;;
 'w' | 'C-w') echo "$imgs" | xargs -d'\n' readlink -e >"$SXIV_SEL" && notify-send "Selected $(wc -l <<<"$imgs") images" ;;
 'r' | 'C-r') $TERMINAL -e sh -c "vidir - <<<\"$imgs\"" ;;
-'y' | 'C-y') wl-copy -t "$(xdg-mime query filetype "$imgs")" <"$imgs" && notify-send "Image clipped" ;;
+'c' | 'C-c') wl-copy -t "$(xdg-mime query filetype "$imgs")" <"$imgs" && notify-send "Image clipped" ;;
+'y' | 'C-y') wl-copy "$imgs" && notify-send "Image paths clipped" ;;
 'p' | 'C-p') wl-copy <<<"$imgs" && notify-send "Image path clipped" ;;
 'e' | 'C-e') gimp -sdf "$imgs" & ;;
 'd' | 'C-d') printf '%s' "$imgs" | xargs -P 8 -n 4 ripdrag -a & ;;
