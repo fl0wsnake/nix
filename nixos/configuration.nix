@@ -3,10 +3,6 @@
 # security.pam.services.greetd.enableGnomeKeyring = true;
 # services.dbus.packages = [ pkgs.gcr ];
 
-# Also run as part of installation:
-# bun i -g --ignore-scripts --minimum-release-age=0 @opencode/cli@latest @earendil-works/pi-coding-agent
-# pi install npm:pi-toggle-skills
-
 {
   config,
   pkgs,
@@ -72,6 +68,7 @@ in
     enable = true;
     wifi.backend = "iwd";
   };
+  services.tailscale.enable = true;
 
   # Configure network proxy if necessary
   # networking.proxy.default = "http://user:password@proxy:port/";
@@ -332,9 +329,20 @@ in
     ];
   };
 
+  # Also run as part of installation:
+  #
+  # bun a -g \
+  # @earendil-works/pi-coding-agent \
+  # @getpaseo/cli \
+  # @opencode/cli@latest
+  #
+  # pi install npm:pi-toggle-skills
+
   ### PACKAGES
   environment.systemPackages = with pkgs; [
     ### DEV
+    tailscale
+    unstable.oci-cli
     unstable.pi-coding-agent
     android-tools # adb - install apks via usb
     python3
@@ -447,7 +455,7 @@ in
       ];
     })
     transmission_4
-    qbittorrent-enhanced # no reason
+    qbittorrent
     microsoft-edge
     google-chrome
     nix-search-cli

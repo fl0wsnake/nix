@@ -146,14 +146,14 @@ vim.keymap.set("v", "<a-s-o>", ":'<,'>!sort -r<cr>")
 vim.keymap.set("n", "<a-s-o>", Sort_paragraph(true))
 
 --- MOVING AROUND
-vim.keymap.set("n", "<a-j>", ":m .+1<cr>")
-vim.keymap.set("i", "<a-j>", "<esc>:m .+1<cr>==gi")
-vim.keymap.set("v", "<a-j>", ":m '>+1<cr>gv=gv")
-vim.keymap.set("n", "<a-k>", ":m .-2<cr>")
-vim.keymap.set("i", "<a-k>", "<esc>:m .-2<cr>==gi")
-vim.keymap.set("v", "<a-k>", ":m '<-2<cr>gv=gv")
-vim.keymap.set("", "<a-h>", indent_island_prev)
-vim.keymap.set("", "<a-l>", indent_island_next)
+vim.keymap.set("n", "<a-s-j>", ":m .+1<cr>")
+vim.keymap.set("i", "<a-s-j>", "<esc>:m .+1<cr>==gi")
+vim.keymap.set("v", "<a-s-j>", ":m '>+1<cr>gv=gv")
+vim.keymap.set("n", "<a-s-k>", ":m .-2<cr>")
+vim.keymap.set("i", "<a-s-k>", "<esc>:m .-2<cr>==gi")
+vim.keymap.set("v", "<a-s-k>", ":m '<-2<cr>gv=gv")
+vim.keymap.set("", "<a-k>", jump_indent_island_prev)
+vim.keymap.set("", "<a-j>", jump_indent_island_next)
 
 --- PRESENTATION
 vim.o.list = true

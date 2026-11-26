@@ -63,11 +63,11 @@ local function move_indent_island(direction)
   end
 end
 
-function indent_island_prev()
+function jump_indent_island_prev()
   move_indent_island(-1)
 end
 
-function indent_island_next()
+function jump_indent_island_next()
   move_indent_island(1)
 end
 

@@ -72,7 +72,13 @@ return {
             function()
               if (vim.o.buftype ~= '') then return {} end
               local filepath = vim.fn.expand('%:p')
-              if filepath == '' then return '[No Name]' end
+              if filepath == '' then
+                return {
+                  bar.dropbar_symbol_t:new({
+                    name = '[No Name]', -- Fix errors on cli `nvim` no args.
+                  }),
+                }
+              end
               local git_root = vim.fn.systemlist('git -C ' ..
                 vim.fn.shellescape(vim.fn.fnamemodify(filepath, ':h')) .. ' rev-parse --show-toplevel')[1]
               if vim.v.shell_error ~= 0 or not git_root then

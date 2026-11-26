@@ -5,6 +5,7 @@ out="$("$SCRIPTS/bac" "$1")"
 shift
 seg_counter=1
 ffmpeg_concat_path=/tmp/segments.txt
+echo -n >"$ffmpeg_concat_path"
 while (("$#" >= 2)); do
   seg_path="/tmp/part${seg_counter}.mp4"
   rm "$seg_path"
@@ -24,10 +25,11 @@ done
 #   -c copy -bsf:v h264_mp4toannexb -f mpegts - |
 #   ffmpeg -i - -c copy -fflags +genpts "$out"
 
-ffmpeg -f concat \
-  -safe 0 \
-  -fflags +genpts \
+ffmpeg -hide_banner -nostdin \
+  -f concat -safe 0 \
   -i "$ffmpeg_concat_path" \
-  -c copy "$out"
+  -map 0 -c copy \
+  -avoid_negative_ts make_zero \
+  "$out"
 
 notify-send "Saved concatenated video under $out"

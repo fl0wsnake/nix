@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+# mini-resume: interactive session picker for `opencode mini` (fzf)
+# Lists sessions in the current project, pick one, resumes it in mini.
+
+session=$(opencode session list 2>/dev/null |
+  fzf --delimiter='\t' --with-nth=2,3 --no-preview \
+    --prompt='mini resume> ' \
+    --header='Enter: resume in mini  ·  Esc: cancel' |
+  cut -f1)
+[[ -z "$session" ]] && return 0
+opencode mini -s "$session"

@@ -74,16 +74,16 @@
    (deflisten watch-battery 'watch-battery')
    (defwidget battery []
     (box :space-evenly false :class
-     {watch-battery.status == "Discharging" && watch-battery.capacity < watch-battery.charge_stop ? "hl": "nohl"}
-     {watch-battery.status == "Charging" ? "" : 
-     watch-battery.status == "Discharging" ? 
-     (watch-battery.capacity > 80 ? "" : 
-      watch-battery.capacity > 60 ? "" : 
-      watch-battery.capacity > 40 ? "" : 
-      watch-battery.capacity > 20 ? "" : 
+     {EWW_BATTERY.BAT0.status == "Discharging" && EWW_BATTERY.BAT0.capacity < watch-battery.charge_stop ? "hl": "nohl"}
+     {EWW_BATTERY.BAT0.status == "Charging" ? "" : 
+     EWW_BATTERY.BAT0.status == "Discharging" ? 
+     (EWW_BATTERY.BAT0.capacity > 80 ? "" : 
+      EWW_BATTERY.BAT0.capacity > 60 ? "" : 
+      EWW_BATTERY.BAT0.capacity > 40 ? "" : 
+      EWW_BATTERY.BAT0.capacity > 20 ? "" : 
       "") : 
      ""}
-     {watch-battery.capacity}"/"{watch-battery.charge_stop}
+     {EWW_BATTERY.BAT0.capacity}"/"{watch-battery.charge_stop}
     )
    )
 

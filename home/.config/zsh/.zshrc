@@ -39,7 +39,7 @@ alias T=/tmp
 alias TR="$HOME/.local/share/Trash/files"
 alias adbi='adb wait-for-device && adb install'
 alias ba="bun add"
-alias bag="bun add -g"
+alias bag="bun add -g --ignore-scripts"
 alias bl="bun list"
 alias blg="bun list -g"
 alias bootfix='NIXOS_INSTALL_BOOTLOADER=1 /run/current-system/bin/switch-to-configuration boot'
@@ -75,7 +75,7 @@ alias ewwd='killall -r eww; eww daemon; eww open bar; eww logs'
 alias fatcheck="find . -type d -print0 | xargs -0 -I D python3 -c \"import os,math; d='D'; s=sum(math.ceil(len(f)/13) for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))); if s > 65536: print(d)\" 2>/dev/null" # FAT32 errors if ls_wc*filename_length/13>2^16
 alias fdisk='sudo fdisk -l'
 alias font='fc-list'
-alias g="git status -s && git log --graph --oneline --date-order --color=always --all"
+alias g="git log --graph --oneline --date-order --color=always --all"
 alias ga='git add -A'
 alias gb='git branch'
 alias gbd='git branch --delete'
@@ -101,9 +101,10 @@ alias gr="git reset" # for simple unstage all
 alias grb='git rebase -i'
 alias grba='git rebase --abort'
 alias grbx='git rebase -X ours'
-alias gre="git reflog --date=relative"
+alias gre='git restore -s HEAD'
 alias grep='grep --color'
 alias grh='git reset --hard'
+alias grl="git reflog --date=relative"
 alias grs="git reset --soft"
 alias gs='git status -s'
 alias gst='git stash -k'
@@ -126,14 +127,19 @@ alias ln='ln -sT'
 alias ls='ls --color=always -A'
 alias lsblk='lsblk -f'
 alias md="mkdir -p"
+alias mem="ps -eo comm,rss --no-headers | awk '{a[\$1]+=\$2} END {for (i in a) printf \"%.f\t%s\n\", a[i]/1024, i}' | sort -rn | head -n 20"
 alias mkdir='mkdir -p'
 alias n='nmcli'
 alias nf='nix flake'
 alias ns="nix-shell --run zsh"
 alias nu='nix flake update'
 alias o=xdg-open
+alias oc='opencode'
+alias ocm='opencode mini'
+alias ocr='opencode-mini-resume'
 alias p=wl-paste
 alias pg='pgrep -fal'
+alias pi='pi -nbt'
 alias pk='pkill -fc'
 alias pkill='pkill -c'
 alias rsync-mtp='rsync -aP --no-perms --no-owner --no-group'
@@ -190,7 +196,7 @@ bindkey '^?' backward-delete-char
 
 # COMMANDS
 di() { for arg in $@; do nix profile add nixpkgs#$arg; done }
-ds() { unbuffer nix-search -d "$@" || nix search nixpkgs "$@"| less }
+ds() { unbuffer nix-search -d -c stable "$@" || unbuffer nix-search -d "$@" | less }
 mt() { mkdir -p "$(dirname "$1")" && touch "$1" && xdg-open "$1"}
 mdcd() {
   if [ $#@ -gt 1 ]; then

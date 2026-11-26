@@ -10,6 +10,7 @@ DIR="$(readlink -f "$(dirname "$0")")" || exit
 
 # Cloud
 ln -sTv ~/.config/rclone/rclone.conf $SYNC/.config/rclone.conf 2>/dev/null
+ln -sTv ~/.pi/agent/web-search.json $SYNC/.config/pi-web-search.json 2>/dev/null
 
 # NixOS
 sudo ln -sTv $DIR/nixos /etc/nixos 2>/dev/null
@@ -37,6 +38,7 @@ paths=(
   ~/.config/mpv
   ~/.config/nnn/config
   ~/.config/nnn/plugins
+  ~/.config/qBittorrent/themes/Nightseed-OLED.qbtheme
   ~/.config/nsxiv
   ~/.config/nvim
   ~/.config/rofi

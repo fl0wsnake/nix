@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+
+### Preservs timestamps.
+### Vids with jumping timestamps result in a shuffle.
+
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+  printf 'Usage: vidconcat [-o output.mp4] [--] video [video ...]\n'
+}
+
+die() {
+  printf 'vidconcat: %s\n' "$*" >&2
+  exit 1
+}
+
+video_signature() {
+  ffprobe -v error -select_streams v:0 \
+    -show_entries stream=codec_name,profile,width,height,sample_aspect_ratio,pix_fmt,level,field_order,color_range,color_space,color_transfer,color_primaries,time_base,extradata_hash \
+    -show_data_hash sha256 -of compact=p=0:nk=0 -i "$1"
+}
+
+audio_signature() {
+  ffprobe -v error -select_streams a:0 \
+    -show_entries stream=codec_name,profile,sample_rate,channels,channel_layout,time_base,extradata_hash \
+    -show_data_hash sha256 -of compact=p=0:nk=0 -i "$1"
+}
+
+inputs=()
+output=
+while (($#)); do
+  case "$1" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  -o | --output)
+    (($# >= 2)) || die "missing path after $1"
+    output=$2
+    shift 2
+    ;;
+  --)
+    shift
+    inputs+=("$@")
+    break
+    ;;
+  -*)
+    die "unknown option: $1 (use -- before paths beginning with -)"
+    ;;
+  *)
+    inputs+=("$1")
+    shift
+    ;;
+  esac
+done
+
+((${#inputs[@]} > 0)) || {
+  usage >&2
+  exit 2
+}
+
+command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg is required"
+command -v ffprobe >/dev/null 2>&1 || die "ffprobe is required"
+
+if [[ -z "$output" ]]; then
+  first_input=${inputs[0]}
+  first_name=${first_input##*/}
+  if [[ "$first_name" == *.* ]]; then
+    output="${first_input%.*}_concat.mp4"
+  else
+    output="${first_input}_concat.mp4"
+  fi
+  output_base=${output%.mp4}
+  output_index=1
+  while [[ -e "$output" || -L "$output" ]]; do
+    output="${output_base}_${output_index}.mp4"
+    output_index=$((output_index + 1))
+  done
+fi
+
+[[ "${output##*.}" == [mM][pP]4 ]] || die "output must have an .mp4 extension"
+[[ ! -e "$output" && ! -L "$output" ]] || die "output already exists: $output"
+output_dir=$(dirname -- "$output")
+[[ -d "$output_dir" ]] || die "output directory does not exist: $output_dir"
+
+work_dir=$(mktemp -d /tmp/vidconcat.XXXXXX) || die "could not create a temporary directory in /tmp"
+trap 'rm -rf -- "$work_dir"' EXIT
+
+input_video_signatures=()
+input_audio_signatures=()
+input_codecs=()
+input_pixel_formats=()
+input_sample_aspects=()
+input_field_orders=()
+input_durations=()
+input_has_audio=()
+input_audio_decodable=()
+input_audio_copy_compatible=()
+input_rotation_is_zero=()
+max_width=0
+max_height=0
+max_frame_rate=0
+
+for ((index = 0; index < ${#inputs[@]}; index++)); do
+  input=${inputs[index]}
+  [[ -f "$input" && -r "$input" ]] || die "not a readable file: $input"
+
+  if ! probe_output=$(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=codec_name,width,height,pix_fmt,sample_aspect_ratio,field_order,avg_frame_rate,r_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation \
+    -of flat -i "$input"); then
+    die "could not read video metadata: $input"
+  fi
+
+  codec=
+  width=
+  height=
+  pixel_format=
+  sample_aspect=
+  field_order=
+  avg_frame_rate=
+  r_frame_rate=
+  duration=
+  rotation=
+  while IFS='=' read -r key value; do
+    value=${value#\"}
+    value=${value%\"}
+    case "$key" in
+    *.codec_name) codec=$value ;;
+    *.width) width=$value ;;
+    *.height) height=$value ;;
+    *.pix_fmt) pixel_format=$value ;;
+    *.sample_aspect_ratio) sample_aspect=$value ;;
+    *.field_order) field_order=$value ;;
+    *.avg_frame_rate) avg_frame_rate=$value ;;
+    *.r_frame_rate) r_frame_rate=$value ;;
+    *.duration) duration=$value ;;
+    *.rotation | *.rotate) rotation=$value ;;
+    esac
+  done <<<"$probe_output"
+
+  [[ "$width" =~ ^[0-9]+$ && "$height" =~ ^[0-9]+$ ]] || die "no decodable video stream: $input"
+  ((width > 0 && height > 0)) || die "invalid video dimensions: $input"
+
+  rotated=$(awk -v rotation="$rotation" 'BEGIN {
+    if (rotation ~ /^[-+]?[0-9]+([.][0-9]+)?$/) {
+      angle = (rotation + 0) % 360
+      if (angle < 0) angle += 360
+      if (angle == 90 || angle == 270) print 1
+    }
+  }')
+  rotation_is_zero=$(awk -v rotation="$rotation" 'BEGIN {
+    if (rotation == "" || rotation !~ /^[-+]?[0-9]+([.][0-9]+)?$/) {
+      print 1
+    } else {
+      angle = (rotation + 0) % 360
+      if (angle < 0) angle += 360
+      if (angle == 0) print 1
+    }
+  }')
+  if [[ "$rotated" == 1 ]]; then
+    dimension=$width
+    width=$height
+    height=$dimension
+  fi
+
+  if ((width > max_width)); then max_width=$width; fi
+  if ((height > max_height)); then max_height=$height; fi
+
+  frame_rate=$(awk -v rate="$avg_frame_rate" 'BEGIN {
+    n = split(rate, part, "/")
+    denominator = n == 2 ? part[2] + 0 : 1
+    if (part[1] + 0 > 0 && denominator > 0) printf "%.3f", (part[1] + 0) / denominator
+  }')
+  if [[ -z "$frame_rate" ]]; then
+    frame_rate=$(awk -v rate="$r_frame_rate" 'BEGIN {
+      n = split(rate, part, "/")
+      denominator = n == 2 ? part[2] + 0 : 1
+      if (part[1] + 0 > 0 && denominator > 0) printf "%.3f", (part[1] + 0) / denominator
+    }')
+  fi
+  if [[ -n "$frame_rate" ]]; then
+    frame_rate=$(awk -v rate="$frame_rate" 'BEGIN { if (rate > 60) rate = 60; printf "%.3f", rate }')
+    max_frame_rate=$(awk -v current="$max_frame_rate" -v candidate="$frame_rate" 'BEGIN {
+      if (candidate > current) current = candidate
+      printf "%.3f", current
+    }')
+  fi
+
+  duration=$(awk -v value="$duration" 'BEGIN {
+    if (value ~ /^[0-9]+([.][0-9]+)?$/ && value + 0 > 0) printf "%.6f", value + 0
+  }')
+  if [[ -z "$duration" ]]; then
+    if ! format_duration=$(ffprobe -v error -show_entries format=duration \
+      -of default=noprint_wrappers=1:nokey=1 -i "$input"); then
+      die "could not determine video duration: $input"
+    fi
+    duration=$(awk -v value="$format_duration" 'BEGIN {
+      if (value ~ /^[0-9]+([.][0-9]+)?$/ && value + 0 > 0) printf "%.6f", value + 0
+    }')
+  fi
+  [[ -n "$duration" ]] || die "could not determine video duration: $input"
+
+  video_info=$(video_signature "$input") || die "could not inspect video stream: $input"
+  audio_info=$(audio_signature "$input") || die "could not inspect audio stream: $input"
+
+  input_video_signatures+=("$video_info")
+  input_audio_signatures+=("$audio_info")
+  input_codecs+=("$codec")
+  input_pixel_formats+=("$pixel_format")
+  input_sample_aspects+=("$sample_aspect")
+  input_field_orders+=("$field_order")
+  input_durations+=("$duration")
+  input_rotation_is_zero+=("$rotation_is_zero")
+
+  if [[ -n "$audio_info" ]]; then
+    input_has_audio+=(1)
+    if ffmpeg -nostdin -hide_banner -v fatal -xerror -i "$input" \
+      -map 0:a:0 -f null - >/dev/null 2>/dev/null; then
+      input_audio_decodable+=(1)
+    else
+      input_audio_decodable+=(0)
+    fi
+  else
+    input_has_audio+=(0)
+    input_audio_decodable+=(0)
+  fi
+done
+
+((max_width % 2 == 0)) || max_width=$((max_width + 1))
+((max_height % 2 == 0)) || max_height=$((max_height + 1))
+[[ "$max_frame_rate" != 0 ]] || max_frame_rate=30.000
+
+video_copy_mode=1
+audio_copy_mode=1
+reference_video_signature=${input_video_signatures[0]}
+reference_audio_signature=${input_audio_signatures[0]}
+
+for ((index = 0; index < ${#inputs[@]}; index++)); do
+  [[ "${input_video_signatures[index]}" == "$reference_video_signature" ]] || video_copy_mode=0
+  [[ "${input_rotation_is_zero[index]}" == 1 ]] || video_copy_mode=0
+  [[ "${input_has_audio[index]}" == 1 && "${input_audio_decodable[index]}" == 1 ]] || audio_copy_mode=0
+  [[ "${input_audio_signatures[index]}" == "$reference_audio_signature" ]] || audio_copy_mode=0
+done
+
+[[ "${input_codecs[0]}" == h264 ]] || video_copy_mode=0
+[[ "${input_pixel_formats[0]}" == yuv420p ]] || video_copy_mode=0
+[[ "${input_sample_aspects[0]}" == 1:1 ]] || video_copy_mode=0
+[[ "${input_field_orders[0]}" == progressive ]] || video_copy_mode=0
+[[ "$reference_audio_signature" == "codec_name=aac|profile=LC|sample_rate=48000|channels=2|channel_layout=stereo|"* ]] || audio_copy_mode=0
+
+if ((video_copy_mode)); then
+  printf 'vidconcat: copying compatible H.264 video streams\n' >&2
+else
+  printf 'vidconcat: normalizing video streams to H.264\n' >&2
+fi
+if ((audio_copy_mode)); then
+  printf 'vidconcat: copying compatible AAC audio streams\n' >&2
+else
+  printf 'vidconcat: copying compatible AAC audio per input and normalizing the rest\n' >&2
+fi
+
+if ((!video_copy_mode || !audio_copy_mode)); then
+  encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null) || die "could not inspect ffmpeg encoders"
+  if ((!video_copy_mode)); then
+    awk '$2 == "libx264" { found = 1 } END { exit !found }' <<<"$encoders" || die "ffmpeg needs the libx264 encoder"
+  fi
+  if ((!audio_copy_mode)); then
+    awk '$2 == "aac" { found = 1 } END { exit !found }' <<<"$encoders" || die "ffmpeg needs the AAC encoder"
+  fi
+fi
+
+if ((audio_copy_mode)); then
+  for input_audio_copy in "${input_has_audio[@]}"; do
+    input_audio_copy_compatible+=(1)
+  done
+else
+  audio_reference="$work_dir/audio-reference.m4a"
+  if ! ffmpeg -nostdin -hide_banner -v error -y -f lavfi \
+    -i anullsrc=r=48000:cl=stereo:d=1 -c:a aac -b:a 192k -ar 48000 -ac 2 -t 1 "$audio_reference"; then
+    die "could not create the standard AAC reference stream"
+  fi
+  reference_audio_signature=$(audio_signature "$audio_reference") || die "could not inspect the standard AAC reference stream"
+  for ((index = 0; index < ${#inputs[@]}; index++)); do
+    if [[ "${input_audio_decodable[index]}" == 1 && "${input_audio_signatures[index]}" == "$reference_audio_signature" ]]; then
+      input_audio_copy_compatible+=(1)
+    else
+      input_audio_copy_compatible+=(0)
+    fi
+  done
+fi
+
+concat_list="$work_dir/segments.txt"
+: >"$concat_list"
+segment_video_signature=
+segment_audio_signature=
+
+for ((index = 0; index < ${#inputs[@]}; index++)); do
+  input=${inputs[index]}
+  duration=${input_durations[index]}
+  segment="$work_dir/segment_${index}.mp4"
+  ffmpeg_args=(-hide_banner -nostdin -v error -xerror -y -fflags +genpts -i "$input")
+
+  if ((input_has_audio[index] == 0 || input_audio_decodable[index] == 0)); then
+    printf 'vidconcat: replacing missing or invalid audio with silence: %s\n' "$input" >&2
+    ffmpeg_args+=(-f lavfi -t "$duration" -i anullsrc=r=48000:cl=stereo)
+    audio_map=1:a:0
+  else
+    audio_map=0:a:0
+  fi
+
+  ffmpeg_args+=(-map 0:v:0 -map "$audio_map")
+  if ((video_copy_mode)); then
+    ffmpeg_args+=(-c:v copy)
+  else
+    video_filter="scale=${max_width}:${max_height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${max_width}:${max_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${max_frame_rate},format=yuv420p,setpts=PTS-STARTPTS"
+    ffmpeg_args+=(-vf "$video_filter" -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p
+      -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709)
+  fi
+
+  if ((input_audio_copy_compatible[index])); then
+    ffmpeg_args+=(-c:a copy)
+  else
+    audio_filter="aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,apad,atrim=duration=${duration}"
+    ffmpeg_args+=(-af "$audio_filter" -c:a aac -b:a 192k -ar 48000 -ac 2)
+  fi
+
+  ffmpeg_args+=(-t "$duration" -avoid_negative_ts make_zero -video_track_timescale 90000 "$segment")
+  if ! ffmpeg "${ffmpeg_args[@]}"; then
+    die "ffmpeg could not prepare input: $input"
+  fi
+
+  video_start=$(ffprobe -v error -select_streams v:0 -show_entries stream=start_time \
+    -of default=noprint_wrappers=1:nokey=1 -i "$segment") || die "could not inspect prepared video timestamps: $input"
+  audio_start=$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time \
+    -of default=noprint_wrappers=1:nokey=1 -i "$segment") || die "could not inspect prepared audio timestamps: $input"
+  audio_video_delta=$(awk -v video="$video_start" -v audio="$audio_start" 'BEGIN {
+    if (video ~ /^[0-9]+([.][0-9]+)?$/ && audio ~ /^[0-9]+([.][0-9]+)?$/) printf "%.6f", audio - video
+  }')
+  if [[ -n "$audio_video_delta" ]] && awk -v delta="$audio_video_delta" 'BEGIN { exit !(delta > 0.005 || delta < -0.005) }'; then
+    audio_shift=$(awk -v delta="$audio_video_delta" 'BEGIN {
+      if (delta > 0) printf "PTS-%.6f/TB", delta
+      else printf "PTS+%.6f/TB", -delta
+    }')
+    audio_dts_shift=${audio_shift/PTS/DTS}
+    aligned_segment="$work_dir/aligned_${index}.mp4"
+    if ! ffmpeg -nostdin -hide_banner -v error -xerror -y -i "$segment" \
+      -map 0 -c copy -bsf:a "setts=pts=$audio_shift:dts=$audio_dts_shift" \
+      -video_track_timescale 90000 -avoid_negative_ts disabled "$aligned_segment"; then
+      die "could not align audio timestamps: $input"
+    fi
+    segment=$aligned_segment
+  fi
+
+  current_video_signature=$(video_signature "$segment") || die "could not inspect prepared video: $input"
+  current_audio_signature=$(audio_signature "$segment") || die "could not inspect prepared audio: $input"
+  if [[ -z "$segment_video_signature" ]]; then
+    segment_video_signature=$current_video_signature
+    segment_audio_signature=$current_audio_signature
+  else
+    [[ "$current_video_signature" == "$segment_video_signature" ]] || die "prepared video streams are not concat-compatible"
+    [[ "$current_audio_signature" == "$segment_audio_signature" ]] || die "prepared audio streams are not concat-compatible"
+  fi
+
+  printf "file '%s'\n" "$segment" >>"$concat_list"
+done
+
+temp_output="$work_dir/combined.mp4"
+if ! ffmpeg -nostdin -hide_banner -v error -xerror -y -fflags +genpts \
+  -f concat -safe 0 -i "$concat_list" -map 0:v:0 -map 0:a:0 \
+  -c copy "$temp_output"; then
+  die "ffmpeg could not concatenate the prepared segments"
+fi
+
+if ! mv -n -- "$temp_output" "$output"; then
+  [[ ! -e "$output" ]] || rm -f -- "$output"
+  die "could not move the completed MP4 to $output"
+fi
+[[ ! -e "$temp_output" ]] || die "output appeared during encoding; kept the existing file: $output"
+printf 'Saved concatenated video to %s\n' "$output"
