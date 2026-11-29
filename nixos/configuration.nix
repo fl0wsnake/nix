@@ -337,11 +337,16 @@ in
   # @opencode/cli@latest
   #
   # pi install npm:pi-toggle-skills
+  # pi install npm:pi-web-access
+  # pi install npm:pi-permission-system
 
   ### PACKAGES
   environment.systemPackages = with pkgs; [
     ### DEV
     tailscale
+    t3
+    unstable.herdr
+    unstable.herdr-core
     unstable.oci-cli
     unstable.pi-coding-agent
     android-tools # adb - install apks via usb
@@ -406,7 +411,7 @@ in
     libva
     vlc-bittorrent
     ### SOCIAL
-    viber
+    unstable.viber
     ayugram-desktop # if breaks use nixpkgs#tdl
     zapzap
     ### HARDWARE

@@ -65,6 +65,7 @@ alias dq='nix-env -qaP | grep'
 alias dr="sudo nixos-rebuild switch --upgrade"
 alias drb="dr && reboot"
 alias drs="dr && shutdown now"
+alias dru="(cd ~/.config/nixos-rice/nixos && nix flake update stable && nix flake update nixpkgs-unstable && sudo nixos-rebuild switch --upgrade)"
 alias dt="nix profile list --json | jq '.elements | keys[]' | xargs nix profile remove; nix-store --gc"
 alias du='du -h'
 alias dun='nix-env --uninstall'
@@ -105,6 +106,7 @@ alias gre='git restore -s HEAD'
 alias grep='grep --color'
 alias grh='git reset --hard'
 alias grl="git reflog --date=relative"
+alias grm='git rm --cached'
 alias grs="git reset --soft"
 alias gs='git status -s'
 alias gst='git stash -k'
@@ -116,7 +118,8 @@ alias gur='git update-ref --no-deref HEAD'
 alias gw='git switch'
 alias gwd='git switch --detach'
 alias gwm='git switch --merge'
-alias h="$EDITOR $HISTFILE"
+alias h='herdr'
+alias hi="$EDITOR $HISTFILE"
 alias jcl='journalctl --since today --reverse'
 alias jr='just run'
 alias kat='killall -15 -r'
@@ -139,12 +142,13 @@ alias ocm='opencode mini'
 alias ocr='opencode-mini-resume'
 alias p=wl-paste
 alias pg='pgrep -fal'
-alias pi='pi -nbt'
+alias pin='pi -nbt'
 alias pk='pkill -fc'
 alias pkill='pkill -c'
 alias rsync-mtp='rsync -aP --no-perms --no-owner --no-group'
 alias rsync='rsync -aP'
 alias scl='systemctl --user'
+alias scp='scp -r' # follow dirs and symlinks
 alias sdn='shutdown now'
 alias se="sudo -e"
 alias t=touch
@@ -195,8 +199,18 @@ bindkey '^[[1;5D' backward-word # left
 bindkey '^?' backward-delete-char
 
 # COMMANDS
+pi() {
+  case ${1-} in
+    install|remove|uninstall|update|list|config|auth|mcp)
+      command pi "$@"
+      ;;
+    *)
+      command pi -nbt
+      ;;
+  esac
+}
 di() { for arg in $@; do nix profile add nixpkgs#$arg; done }
-ds() { unbuffer nix-search -d -c stable "$@" || unbuffer nix-search -d "$@" | less }
+ds() { unbuffer nix-search -d "$@" | less }
 mt() { mkdir -p "$(dirname "$1")" && touch "$1" && xdg-open "$1"}
 mdcd() {
   if [ $#@ -gt 1 ]; then

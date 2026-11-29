@@ -1,0 +1,14 @@
+// https://github.com/MasuRii/pi-permission-system
+{
+  "defaultPolicy": {
+    "tools": "deny",
+    "bash": "deny",
+    "mcp": "deny",
+    "skills": "allow",
+    "special": "deny"
+  },
+  "tools": {
+    "web_search": "allow",
+    "url_context": "allow"
+  }
+}

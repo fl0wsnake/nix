@@ -1,4 +1,4 @@
-vim.cmd('setl lbr wrap')
+vim.cmd('setl lbr wrap sw=2')
 vim.o.conceallevel = 2
 
 -- --- MARKDOWN TODO remember why add this

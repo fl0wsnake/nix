@@ -59,6 +59,8 @@ paths=(
   ~/.local/share/lf/marks
   ~/.npmrc
   ~/.pi/agent/models.json
+  ~/.pi/agent/pi-permissions.jsonc
+  ~/.pi/agent/agents
   ~/.pi/agent/settings.json
   ~/.profile
   ~/.tmux.conf

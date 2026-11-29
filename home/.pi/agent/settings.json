@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.6.1",
+  "lastChangelogVersion": "1.7.0",
   "theme": "dark",
   "defaultProvider": "openrouter",
   "defaultModel": "z-ai/glm-5.2:free",
@@ -9,9 +9,14 @@
   "tuiMode": "regular",
   "packages": [
     "npm:pi-toggle-skills",
-    "npm:pi-web-search"
+    "npm:pi-web-search",
+    "npm:pi-permission-system"
   ],
   "enabledModels": [
     "deepseek/deepseek-flash"
-  ]
+  ],
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-permission-system\",\"scope\":\"user\"}": "0.8.0"
+  },
+  "hideThinkingBlock": false
 }
