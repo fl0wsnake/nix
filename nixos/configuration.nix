@@ -209,13 +209,25 @@ in
   };
 
   nixpkgs.config = {
-    permittedInsecurePackages = [ "ventoy-1.1.12" ];
+    permittedInsecurePackages = [
+      "ventoy-1.1.12"
+      "electron-40.10.5" # for t3code
+    ];
     allowUnfree = true;
     input-fonts.acceptLicense = true;
   };
 
   environment.variables = envFlatpak // {
   };
+
+  # fix yt-dlp depending on deno that fails to install
+  nixpkgs.overlays = [
+    (final: prev: {
+      yt-dlp = prev.yt-dlp.override {
+        jsRuntime = final.nodejs;
+      };
+    })
+  ];
 
   # ~/.profile defined vars are inaccessible by flatpak.
   # Any app could be launched from flatpak or in other weird ways, hence making one table of truth.
@@ -322,6 +334,7 @@ in
       "w:$HOME/WS;"
     ];
     PATH = [
+      "$HOME/.cargo/bin"
       "$HOME/.bun/bin"
       "$HOME/.npm/bin"
       "$HOME/.local/bin"
@@ -344,7 +357,8 @@ in
   environment.systemPackages = with pkgs; [
     ### DEV
     tailscale
-    t3
+    t3code
+    unstable.paseo
     unstable.herdr
     unstable.herdr-core
     unstable.oci-cli
@@ -372,7 +386,6 @@ in
     shfmt
     cloc
     typescript-language-server
-    deno
     basedpyright
     ruff
     tree-sitter

@@ -55,6 +55,7 @@ alias crawl='wget -r -l inf -k -p -N -e robots=off --user-agent="Mozilla/5.0 (Wi
 alias cx='codex'
 alias cxr='codex resume'
 alias d=dict
+alias dd='nix why-depends /run/current-system nixpkgs#'
 alias dea='direnv allow'
 alias dei='echo "watch_file ./shell.nix\nuse nix"> .envrc; direnv allow'
 alias der='direnv reload'
@@ -142,7 +143,6 @@ alias ocm='opencode mini'
 alias ocr='opencode-mini-resume'
 alias p=wl-paste
 alias pg='pgrep -fal'
-alias pin='pi -nbt'
 alias pk='pkill -fc'
 alias pkill='pkill -c'
 alias rsync-mtp='rsync -aP --no-perms --no-owner --no-group'
@@ -201,7 +201,7 @@ bindkey '^?' backward-delete-char
 # COMMANDS
 pi() {
   case ${1-} in
-    install|remove|uninstall|update|list|config|auth|mcp)
+    install|remove|uninstall|update|list|config|auth|mcp|--help)
       command pi "$@"
       ;;
     *)

@@ -9,8 +9,7 @@
   "tuiMode": "regular",
   "packages": [
     "npm:pi-toggle-skills",
-    "npm:pi-web-search",
-    "npm:pi-permission-system"
+    "npm:pi-web-search"
   ],
   "enabledModels": [
     "deepseek/deepseek-flash"
