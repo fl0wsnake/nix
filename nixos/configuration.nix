@@ -245,6 +245,7 @@ in
     TERMINAL = "alacritty";
     BROWSER = "brave";
     ### SYNC
+    PROFILE_EPHEMERAL = "~/Syncthing/Data/.config/.profile";
     SYNC = "$HOME/Syncthing";
     SCRIPTS_SYNC = "${SYNC}/Data/.config/scripts";
     WIKI = "${SYNC}/Data/Wiki";
@@ -274,7 +275,6 @@ in
     HISTFILESIZE = "100000";
     HISTCONTROL = "ignoredups:erasedups";
     ### ZSH
-    ZDOTDIR = "$HOME/.config/zsh";
     SAVEHIST = "${HISTFILESIZE}";
     ZSH_CUSTOM = "$HOME/.config/zsh/oh-my-zsh/custom";
     AUTO_NOTIFY_THRESHOLD = 1;
@@ -351,7 +351,6 @@ in
   #
   # pi install npm:pi-toggle-skills
   # pi install npm:pi-web-access
-  # pi install npm:pi-permission-system
 
   ### PACKAGES
   environment.systemPackages = with pkgs; [
@@ -700,6 +699,7 @@ in
     };
     udiskie = {
       wantedBy = [ "default.target" ];
+      unitConfig.ConditionUser = "nix"; # fix racing for both $USER and root
       serviceConfig = {
         ExecStart = "${pkgs.udiskie}/bin/udiskie";
         Restart = "always";

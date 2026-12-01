@@ -253,7 +253,8 @@ vim.keymap.set('', "<leader>bd", function() vim.cmd('e $RICE/nixos/configuration
 vim.keymap.set('', "<leader>bn", function() vim.cmd('e ~/.config/nvim/init.lua') end)
 vim.keymap.set('', "<leader>bs", function() vim.cmd('e ~/.config/sway/config') end)
 vim.keymap.set('', "<leader>bw", function() vim.cmd('Wiki') end)
-vim.keymap.set('', "<leader>bz", function() vim.cmd('e $ZDOTDIR/.zshrc') end)
+vim.keymap.set('', "<leader>bz",
+  function() if os.getenv('ZDOTDIR') then vim.cmd('e $ZDOTDIR/.zshrc') else vim.cmd('e ~/.zshrc') end end)
 vim.keymap.set('', '<leader>bl', function() vim.cmd('e ~/.local/share/nvim/lazy') end)
 vim.keymap.set('', '<leader>bp', function() vim.cmd('e ~/.profile') end)
 

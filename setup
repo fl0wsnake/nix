@@ -38,9 +38,9 @@ paths=(
   ~/.config/mpv
   ~/.config/nnn/config
   ~/.config/nnn/plugins
-  ~/.config/qBittorrent/themes/Nightseed-OLED.qbtheme
   ~/.config/nsxiv
   ~/.config/nvim
+  ~/.config/qBittorrent/themes/Nightseed-OLED.qbtheme
   ~/.config/rofi
   ~/.config/scripts
   ~/.config/starship.toml
@@ -58,10 +58,11 @@ paths=(
   ~/.local/share/applications
   ~/.local/share/lf/marks
   ~/.npmrc
-  ~/.pi/agent/models.json
-  ~/.pi/agent/pi-permissions.jsonc
-  ~/.pi/agent/agents
-  ~/.pi/agent/settings.json
+  ~/.pi/agent/agents               # pi-permission-system plugin
+  ~/.pi/agent/models.json          # for model configs absent in default
+  ~/.pi/agent/pi-permissions.jsonc # pi-permission-system plugin
+  ~/.pi/agent/settings.json        # must
+  ~/.pi/agent/web-search.json      # must
   ~/.profile
   ~/.tmux.conf
   ~/.zprofile
@@ -71,9 +72,8 @@ printf "%s\n" "${paths[@]}" | while read -r path; do
   path_bac="${path/~/$DIR/home}"
   if [[ ! -e "$path_bac" ]]; then
     if [[ ! -e "$path" ]]; then
-      echo "$path"
       echo "No config to backup: $path"
-      exit 1
+      continue
     else
       mkdir -p "$(dirname "$path_bac")"
       echo "Backing up $path to $(readlink -f "$path_bac")"
@@ -82,3 +82,4 @@ printf "%s\n" "${paths[@]}" | while read -r path; do
   fi
   ln -sTv "$path_bac" "$path" 2>/dev/null
 done
+echo "Done."

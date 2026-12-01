@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+ssh oci 'mkdir -p ~/.config ~/.pi/agent'
+
+scp ~/.zshrc opc@oci:~/.zshrc
+scp ~/.config/zsh opc@oci:~/.config/zsh
+cat "${PROFILE_EPHEMERAL:-$HOME/Syncthing/Data/.config/.profile}" | ssh opc@oci 'cat >>~/.zshrc'
+echo 'export PATH="$HOME/.local/bin:$PATH"' | ssh opc@oci 'cat >>~/.zshrc'
+
+scp ~/.pi/agent/settings.json opc@oci:~/.pi/agent/settings.json
+scp ~/.pi/agent/web-search.json opc@oci:~/.pi/agent/web-search.json
+scp ~/.pi/agent/auth.json opc@oci:~/.pi/agent/auth.json
+
+ssh oci <<'EOF'
+sudo dnf install -y zsh
+sudo usermod -s "$(command -v zsh)" "$USER"'
+EOF
+
+ssh oci <<'EOF'
+curl -fsSL https://pi.dev/install.sh | sh
+pi install npm:pi-toggle-skills
+pi install npm:pi-web-access
+EOF
+
+ssh oci <<'EOF'
+curl -fsSL https://herdr.dev/install.sh | sh               # for access from linux
+curl -fsSL https://releases.herdr.dev/core/install.sh | sh # for access from android
+EOF

@@ -9,13 +9,14 @@
   "tuiMode": "regular",
   "packages": [
     "npm:pi-toggle-skills",
-    "npm:pi-web-search"
+    "npm:pi-web-access"
   ],
   "enabledModels": [
-    "deepseek/deepseek-flash"
+    "deepseek-flash"
   ],
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-permission-system\",\"scope\":\"user\"}": "0.8.0"
+    "{\"source\":\"npm:pi-permission-system\",\"scope\":\"user\"}": "0.8.0",
+    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0"
   },
-  "hideThinkingBlock": false
+  "hideThinkingBlock": true
 }

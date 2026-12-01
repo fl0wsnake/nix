@@ -1,4 +1,7 @@
-. "$SYNC/Data/.config/.profile";
+PROFILE_EPHEMERAL="$SYNC/Data/.config/.profile"
+if [[ -e "$PROFILE_EPHEMERAL" ]]; then
+  . "$PROFILE_EPHEMERAL";
+fi
 
 function set_terminal_title() {
   echo -en "\e]2;$(sed s@^$HOME@~@ <<<$PWD)" # it had \a at the end on the Internet where I found it
@@ -143,6 +146,7 @@ alias ocm='opencode mini'
 alias ocr='opencode-mini-resume'
 alias p=wl-paste
 alias pg='pgrep -fal'
+alias pir='pi -r'
 alias pk='pkill -fc'
 alias pkill='pkill -c'
 alias rsync-mtp='rsync -aP --no-perms --no-owner --no-group'
@@ -171,8 +175,8 @@ alias zf='zig fetch --save git+'
 alias zr='zig build --summary none -freference-trace=7 -Doptimize=Debug run -- '
 alias zt='zig build --summary none -freference-trace=7 -Doptimize=Debug test -- '
 
-. "$ZDOTDIR"/modules/keymaps
-. "$ZDOTDIR"/modules/expand-dots
+. ~/.config/zsh/modules/keymaps
+. ~/.config/zsh/modules/expand-dots
 
 # `^` for `ctrl`, `^[` for `alt`
 bindkey "^[h" edit-history       # a-h
@@ -201,7 +205,7 @@ bindkey '^?' backward-delete-char
 # COMMANDS
 pi() {
   case ${1-} in
-    install|remove|uninstall|update|list|config|auth|mcp|--help)
+    install|remove|uninstall|update|list|config|auth|mcp|--help|--list-models)
       command pi "$@"
       ;;
     *)
