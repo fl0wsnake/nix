@@ -698,10 +698,12 @@ in
       };
     };
     udiskie = {
-      wantedBy = [ "default.target" ];
-      unitConfig.ConditionUser = "nix"; # fix racing for both $USER and root
+      wantedBy = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      unitConfig.ConditionUser = "nix";
       serviceConfig = {
-        ExecStart = "${pkgs.udiskie}/bin/udiskie";
+        ExecStart = "${pkgs.udiskie}/bin/udiskie --automount";
         Restart = "always";
       };
     };
@@ -780,7 +782,7 @@ in
 
   services.udisks2 = {
     enable = true; # required for udiskie
-    # mountOnMedia = true; # otherwise it creates /run/media/$USER without `x` permissions, which doesn't let Transmission download
+    mountOnMedia = false; # use /run/media/$USER, based on the user running udiskie
     settings = {
       "mount_options.conf" = {
         defaults = {
