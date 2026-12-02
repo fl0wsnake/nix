@@ -5,6 +5,20 @@ ssh oci 'mkdir -p ~/.config ~/.pi/agent'
 scp ~/.zshrc opc@oci:~/.zshrc
 scp ~/.config/zsh opc@oci:~/.config/zsh
 cat "${PROFILE_EPHEMERAL:-$HOME/Syncthing/Data/.config/.profile}" | ssh opc@oci 'cat >>~/.zshrc'
+
+# install zsh plugins
+ssh oci <<'EOF'
+el="$(rpm -E %rhel)"
+sudo dnf install -y "oracle-epel-release-el${el}" dnf-plugins-core zsh
+sudo dnf config-manager --set-enable "ol${el}_developer_EPEL"
+sudo dnf install -y zsh-autosuggestions zsh-syntax-highlighting
+EOF
+cat <<'EOF' | ssh opc@oci 'cat >>~/.zshrc'
+autoload -Uz compinit && compinit
+source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+EOF
+
 echo 'export PATH="$HOME/.local/bin:$PATH"' | ssh opc@oci 'cat >>~/.zshrc'
 
 scp ~/.pi/agent/settings.json opc@oci:~/.pi/agent/settings.json

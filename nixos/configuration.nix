@@ -663,9 +663,12 @@ in
   hardware.bluetooth.enable = true;
   services.blueman.enable = true; # Enables the Blueman graphical tool
 
+  users.users.nix.linger = true;
+  users.users.root.linger = false; # fix starting services as root on non-root login
   systemd.user.services = {
     # upower signals are not handled by wayland
     batsignal = {
+      unitConfig.ConditionUser = "nix"; # ultimate fix
       wantedBy = [ "default.target" ];
       serviceConfig = {
         ExecStart = "${pkgs.batsignal}/bin/batsignal -w 40 -c 30 -d 20 -D 'shutdown now'";
@@ -673,6 +676,7 @@ in
       };
     };
     tray-ready = {
+      unitConfig.ConditionUser = "nix";
       wantedBy = [ "default.target" ];
       after = [ "graphical-session.target" ];
       requires = [ "graphical-session.target" ];
@@ -690,6 +694,7 @@ in
       };
     };
     dropbox = {
+      unitConfig.ConditionUser = "nix";
       wantedBy = [ "default.target" ];
       after = [ "tray-ready.service" ];
       serviceConfig = {
@@ -698,38 +703,41 @@ in
       };
     };
     udiskie = {
+      unitConfig.ConditionUser = "nix";
       wantedBy = [ "graphical-session.target" ];
       after = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
-      unitConfig.ConditionUser = "nix";
       serviceConfig = {
         ExecStart = "${pkgs.udiskie}/bin/udiskie --automount";
         Restart = "always";
       };
     };
-    syncthing-1 = {
+    syncthing = {
+      unitConfig.ConditionUser = "nix";
       after = [ "network.target" ];
       wantedBy = [ "default.target" ];
       serviceConfig = with config.environment.sessionVariables; {
         ExecStart = ''
           ${pkgs.syncthing}/bin/syncthing --no-browser --no-restart --logflags=0 \
             --gui-address '0.0.0.0:8384' \
-            --home '/home/${USER}/.config/syncthing-1'
+            --home '/home/${USER}/.config/syncthing'
         '';
       };
     };
-    syncthing-2 = {
+    syncthing-drive = {
+      unitConfig.ConditionUser = "nix";
       after = [ "network.target" ];
       wantedBy = [ "default.target" ];
       serviceConfig = with config.environment.sessionVariables; {
         ExecStart = ''
           ${pkgs.syncthing}/bin/syncthing --no-browser --no-restart --logflags=0 \
             --gui-address '0.0.0.0:8385' \
-            --home '/home/${USER}/.config/syncthing-2'
+            --home '/home/${USER}/.config/syncthing-drive'
         '';
       };
     };
     trash-empty = {
+      unitConfig.ConditionUser = "nix";
       wantedBy = [ "timers.target" ];
       serviceConfig = {
         Type = "oneshot";
@@ -739,6 +747,7 @@ in
   };
   systemd.user.timers = {
     trash-empty = {
+      unitConfig.ConditionUser = "nix";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = "daily";

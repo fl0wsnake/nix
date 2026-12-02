@@ -44,8 +44,8 @@ paths=(
   ~/.config/rofi
   ~/.config/scripts
   ~/.config/starship.toml
-  ~/.config/syncthing-1/config.xml
-  ~/.config/syncthing-2/config.xml
+  ~/.config/syncthing/config.xml
+  ~/.config/syncthing-drive/config.xml
   ~/.config/syncthingtray.ini
   ~/.config/vimiv
   ~/.config/waybar
@@ -80,6 +80,6 @@ printf "%s\n" "${paths[@]}" | while read -r path; do
       mv "$path" "$path_bac"
     fi
   fi
-  ln -sTv "$path_bac" "$path" 2>/dev/null
+  ln -sTvf "$path_bac" "$path" 2>/dev/null
 done
 echo "Done."

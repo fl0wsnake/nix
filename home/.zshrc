@@ -204,14 +204,92 @@ bindkey '^?' backward-delete-char
 
 # COMMANDS
 pi() {
-  case ${1-} in
-    install|remove|uninstall|update|list|config|auth|mcp|--help|--list-models)
+  local -a args
+  args=( "$@" )
+  local arg next
+  local -i i=1 add_nbt=1
+
+  case ${args[1]-} in
+    install|remove|uninstall|update|list|config|auth|mcp)
       command pi "$@"
-      ;;
-    *)
-      command pi -nbt
-      ;;
+      return ;;
+    --help|-h|--version|-v|--list-models)
+      add_nbt=0 ;;
   esac
+
+  while (( i <= $#args )); do
+    arg=${args[i]}
+    case $arg in
+      --)
+        if (( i < $#args )); then
+          print -u2 -- 'pi: positional arguments are disabled; pass options or a pi subcommand'
+          return 2
+        fi
+        break ;;
+      --provider|--model|--api-key|--system-prompt|--append-system-prompt|--name|-n|\
+      --session|--session-id|--fork|--session-dir|--models|--tools|-t|\
+      --exclude-tools|-xt|--thinking|--export|--extension|-e|--skill|\
+      --prompt-template|--theme|--use-theme)
+        if (( i < $#args )); then
+          i=$(( i + 1 ))
+        fi
+        if [[ $arg == --export ]] && (( i < $#args )); then
+          next=${args[i+1]}
+          if [[ $next != -* && $next != @* ]]; then
+            i=$(( i + 1 ))
+          fi
+        fi
+        ;;
+      --mode|--tui-mode)
+        next=${args[i+1]-}
+        if (( i < $#args )) && [[ $next != -* ]]; then
+          i=$(( i + 1 ))
+        fi
+        ;;
+      --list-models)
+        next=${args[i+1]-}
+        if (( i < $#args )) && [[ $next != -* && $next != @* ]]; then
+          i=$(( i + 1 ))
+        fi
+        ;;
+      --print|-p)
+        if (( i < $#args )); then
+          next=${args[i+1]}
+          if [[ $next == @* || $next != -* || $next == ---* ]]; then
+            print -u2 -- 'pi: positional arguments are disabled; pass options or a pi subcommand'
+            return 2
+          fi
+        fi
+        ;;
+      --no-tools|-nt|--no-builtin-tools|-nbt)
+        add_nbt=0 ;;
+      --continue|-c|--resume|-r|--no-session|--no-extensions|-ne|\
+      --no-mcp|--no-skills|-ns|--no-prompt-templates|-np|--no-themes|\
+      --no-context-files|-nc|--verbose|--approve|-a|--no-approve|-na|\
+      --offline|--help|-h|--version|-v)
+        ;;
+      --*)
+        if [[ $arg != *=* ]] && (( i < $#args )); then
+          next=${args[i+1]}
+          if [[ $next != -* && $next != @* ]]; then
+            i=$(( i + 1 ))
+          fi
+        fi
+        ;;
+      -* )
+        ;;
+      *)
+        print -u2 -- 'pi: positional arguments are disabled; pass options or a pi subcommand'
+        return 2 ;;
+    esac
+    i=$(( i + 1 ))
+  done
+
+  if (( add_nbt )); then
+    command pi -nbt "$@"
+  else
+    command pi "$@"
+  fi
 }
 di() { for arg in $@; do nix profile add nixpkgs#$arg; done }
 ds() { unbuffer nix-search -d "$@" | less }
