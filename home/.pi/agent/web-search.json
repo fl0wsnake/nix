@@ -1,4 +1,7 @@
 {
   "provider": "all",
-  "exaApiKey": "$EXA_API_KEY"
+  "exaApiKey": "$EXA_API_KEY",
+  "fetchRouting": {
+    "allowRemoteHostedProviders": true
+  }
 }

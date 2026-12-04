@@ -12,6 +12,20 @@
 }:
 
 let
+  rodeo = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
+    pname = "rodeo";
+    version = "0.2.1"; # https://rodeo.lukeed.com/download/latest
+    src = pkgs.fetchurl {
+      url = "https://rodeo.lukeed.com/download/v${finalAttrs.version}/rodeo-x86_64-unknown-linux-musl.tar.gz";
+      hash = "sha256-0r7u6VCW4N8f9w5BbjIY+Xh8olC8hmunHAH/yBxYNco="; # replace with the real hash
+    };
+    sourceRoot = ".";
+    dontConfigure = true;
+    dontBuild = true;
+    installPhase = ''
+      install -Dm755 rodeo $out/bin/rodeo
+    '';
+  });
   envFlatpak = {
     LC_COLLATE = "C"; # Affects all file pickers; Should be default, because:
     # LC_COLLATE= ls # no way to put names at very start/end:
@@ -355,10 +369,10 @@ in
   ### PACKAGES
   environment.systemPackages = with pkgs; [
     ### DEV
+    rodeo
     tailscale
     t3code
     unstable.paseo
-    unstable.herdr
     unstable.herdr-core
     unstable.oci-cli
     unstable.pi-coding-agent

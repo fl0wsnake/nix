@@ -44,8 +44,8 @@ paths=(
   ~/.config/rofi
   ~/.config/scripts
   ~/.config/starship.toml
-  ~/.config/syncthing/config.xml
   ~/.config/syncthing-drive/config.xml
+  ~/.config/syncthing/config.xml
   ~/.config/syncthingtray.ini
   ~/.config/vimiv
   ~/.config/waybar
@@ -58,7 +58,8 @@ paths=(
   ~/.local/share/applications
   ~/.local/share/lf/marks
   ~/.npmrc
-  ~/.pi/agent/agents               # pi-permission-system plugin
+  ~/.pi/agent/agents # pi-permission-system plugin
+  ~/.pi/agent/extensions
   ~/.pi/agent/models.json          # for model configs absent in default
   ~/.pi/agent/pi-permissions.jsonc # pi-permission-system plugin
   ~/.pi/agent/settings.json        # must
