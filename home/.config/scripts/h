@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+set -u
+exec </dev/tty >/dev/tty 2>&1               # own the tty even if launched from a pipe
+saved=$(stty -g)                            # single termios snapshot = the whole contract
+ui() { printf '\033[?1049h\033[2J\033[H'; } # our alt screen
+plain() { printf '\033[?1049l'; }
+raw() { stty raw -echo; }
+cooked() { stty "$saved"; }
+trap 'cooked; plain' EXIT INT TERM HUP
+
+sel=0
+while :; do
+  ui
+  mapfile -t rows < <(hc ls --json |
+    jq -r '.terminals[] | [.address + .name, .agent, (.cwd // "-")] | @tsv')
+  printf '%-12s %-12s %-8s %s\n\n' ADDRESS AGENT CWD
+  for i in "${!rows[@]}"; do
+    IFS=$'\t' read -r a n st cwd <<<"${rows[i]}"
+    ((i == sel)) && printf '\033[7m' || printf '\033[0m'
+    printf '%-12s %-12s %-8s %s\n' "$a" "$n" "$st" "$cwd"
+  done
+  printf '\033[0m\nj/k move   enter attach   n new pi   d kill   q quit\n'
+  printf 'last: %s\n' "$(cat "$HOME/.cache/shapeshift" 2>/dev/null)"
+
+  raw
+  IFS= read -rsn1 k
+  read_status=$?
+  cooked # one byte, no echo, no line discipline
+  ((read_status == 0)) || break
+  case $k in
+  j) ((sel = (sel + 1) % ${#rows[@]})) ;;
+  k) ((sel = (sel - 1 + ${#rows[@]}) % ${#rows[@]})) ;;
+  n)
+    plain
+    cooked
+    read -rp 'dir for new pi: ' d
+    name="pi-$(basename "$d" | tr 'A-Z.' 'a-z-' | cut -c1-24)"
+    hc run --bg --keep --name "$name" --label kind=pi --cwd "$d" pi
+    ;;
+  d)
+    plain
+    cooked
+    IFS=$'\t' read -r a _ _ _ <<<"${rows[sel]}"
+    hc kill "$a"
+    ;;
+  q) break ;;
+  $'\r' | $'\n' | '')
+    IFS=$'\t' read -r a _ _ _ <<<"${rows[sel]}"
+    printf '%s\n' "${rows[sel]}" >"$HOME/.cache/shapeshift"
+    plain
+    cooked                       # <- leave alt screen, hand tty back
+    hc attach --history 200 "$a" # <- pi, full experience; ^\ returns
+    ;;                           # loop top: ui + redraw from state
+  esac
+done

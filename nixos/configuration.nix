@@ -259,7 +259,7 @@ in
     TERMINAL = "alacritty";
     BROWSER = "brave";
     ### SYNC
-    PROFILE_EPHEMERAL = "~/Syncthing/Data/.config/.profile";
+    PROFILE_TRANSIENT = "$HOME/Syncthing/Data/.config/.profile";
     SYNC = "$HOME/Syncthing";
     SCRIPTS_SYNC = "${SYNC}/Data/.config/scripts";
     WIKI = "${SYNC}/Data/Wiki";
@@ -685,7 +685,7 @@ in
       unitConfig.ConditionUser = "nix"; # ultimate fix
       wantedBy = [ "default.target" ];
       serviceConfig = {
-        ExecStart = "${pkgs.batsignal}/bin/batsignal -w 40 -c 30 -d 20 -D 'shutdown now'";
+        ExecStart = "${pkgs.batsignal}/bin/batsignal -w 40 -c 30 -d 20 -D 'sudo poweroff'";
         Restart = "always";
       };
     };

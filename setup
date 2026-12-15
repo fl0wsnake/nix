@@ -6,14 +6,14 @@
 # ln -ST "$HOME/Pictures" "$HOME/Syncthing/0Phone/Pictures"
 
 ### Symlinks to this repo
-DIR="$(readlink -f "$(dirname "$0")")" || exit
+RICE_DIR="$(readlink -f "$(dirname "$0")")" || exit
 
 # Cloud
 ln -sTv ~/.config/rclone/rclone.conf $SYNC/.config/rclone.conf 2>/dev/null
 ln -sTv ~/.pi/agent/web-search.json $SYNC/.config/pi-web-search.json 2>/dev/null
 
 # NixOS
-sudo ln -sTv $DIR/nixos /etc/nixos 2>/dev/null
+sudo ln -sTv $RICE_DIR/nixos /etc/nixos 2>/dev/null
 
 # Home
 # NOTE: don't add ~/.config/transmission/settings.json to this list, it has ever changing entries
@@ -59,6 +59,7 @@ paths=(
   ~/.local/share/lf/marks
   ~/.npmrc
   ~/.pi/agent/agents # pi-permission-system plugin
+  ~/.pi/agent/auth.json
   ~/.pi/agent/extensions
   ~/.pi/agent/models.json          # for model configs absent in default
   ~/.pi/agent/pi-permissions.jsonc # pi-permission-system plugin
@@ -70,7 +71,7 @@ paths=(
 )
 
 printf "%s\n" "${paths[@]}" | while read -r path; do
-  path_bac="${path/~/$DIR/home}"
+  path_bac="${path/~/$RICE_DIR/home}"
   if [[ ! -e "$path_bac" ]]; then
     if [[ ! -e "$path" ]]; then
       echo "No config to backup: $path"

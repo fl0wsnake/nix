@@ -4,7 +4,8 @@ ssh oci 'mkdir -p ~/.config ~/.pi/agent'
 
 scp ~/.zshrc opc@oci:~/.zshrc
 scp ~/.config/zsh opc@oci:~/.config/zsh
-cat "${PROFILE_EPHEMERAL:-$HOME/Syncthing/Data/.config/.profile}" | ssh opc@oci 'cat >>~/.zshrc'
+# cat "$PROFILE_TRANSIENT" | ssh opc@oci 'cat >>~/.zshrc'
+scp "$PROFILE_TRANSIENT" opc@oci:~/.profile_transient
 
 # install zsh plugins
 ssh oci <<'EOF'
@@ -21,9 +22,10 @@ EOF
 
 echo 'export PATH="$HOME/.local/bin:$PATH"' | ssh opc@oci 'cat >>~/.zshrc'
 
+scp ~/.pi/agent/auth.json opc@oci:~/.pi/agent/auth.json
+scp ~/.pi/agent/extensions opc@oci:~/.pi/agent/extensions
 scp ~/.pi/agent/settings.json opc@oci:~/.pi/agent/settings.json
 scp ~/.pi/agent/web-search.json opc@oci:~/.pi/agent/web-search.json
-scp ~/.pi/agent/auth.json opc@oci:~/.pi/agent/auth.json
 
 ssh oci <<'EOF'
 sudo dnf install -y zsh

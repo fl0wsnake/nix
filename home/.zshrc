@@ -1,6 +1,5 @@
-PROFILE_EPHEMERAL="$SYNC/Data/.config/.profile"
-if [[ -e "$PROFILE_EPHEMERAL" ]]; then
-  . "$PROFILE_EPHEMERAL";
+if [[ -e ${PROFILE_TRANSIENT:="~/.profile_transient"} ]]; then
+  . "$PROFILE_TRANSIENT";
 fi
 
 function set_terminal_title() {
@@ -122,9 +121,7 @@ alias gur='git update-ref --no-deref HEAD'
 alias gw='git switch'
 alias gwd='git switch --detach'
 alias gwm='git switch --merge'
-alias h='herdr-core'
 alias hi="$EDITOR $HISTFILE"
-alias hr='herdr-core run --bg --on oci'
 alias jcl='journalctl --since today --reverse'
 alias jr='just run'
 alias kat='killall -15 -r'
@@ -213,6 +210,7 @@ mdcd() {
     mkdir -p $@ && cd $_
   fi
 }
+dict() {command dict "$@" 2>&1 | less -R;}
 mkv_subs_set_default() { # set eng subs
   if [[ -z "$*" || -d "$*" ]]; then
     find "$@" -maxdepth 1 -name '*.mkv' -type f | while read -r file; do

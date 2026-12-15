@@ -19,16 +19,6 @@ vim.g.maplocalleader = ","
 vim.cmd('set termguicolors title titlestring=%t')
 
 --- FILESYSTEM
-vim.api.nvim_create_autocmd(
-  "BufWritePre", -- mkdir on save
-  {
-    callback = function()
-      if vim.o.ft ~= 'oil' then
-        local dirname = vim.fn.expand('%:p:h')
-        if vim.fn.filereadable(dirname) == 0 then vim.fn.system('mkdir -p ' .. dirname) end
-      end
-    end
-  })
 vim.cmd('set noswapfile autochdir clipboard+=unnamedplus autowrite autowriteall')
 vim.keymap.set("", "<leader>e", function() vim.cmd.file(io.popen('readlink -f ' .. vim.fn.expand('%')):read()) end,
   Silent)
@@ -39,10 +29,14 @@ vim.keymap.set("", "<leader>y",
   end,
   Silent)
 vim.keymap.set("", "<leader>p", function() vim.cmd('e ' .. vim.fn.getreg('+')) end)
-vim.keymap.set("", "<c-s>", function() if vim.o.ft == 'oil' then vim.cmd('w') else vim.cmd('sil! wa') end end)
+vim.keymap.set("", "<c-s>", function()
+  local dirname = vim.fn.expand('%:p:h')
+  if vim.fn.isdirectory(dirname) == 0 then vim.fn.mkdir(dirname, 'p') end
+  vim.cmd('sil! wa')
+end)
 vim.api.nvim_create_autocmd("FocusLost",
-  {                                                                                                           -- wa on FocusLost
-    pattern = '*', nested = true, callback = function() if vim.o.ft ~= 'oil' then vim.cmd('sil! wa') end end, -- nested for write aucmds
+  {                                                                                                                  -- wa on FocusLost
+    pattern = '*', nested = true, callback = function() if vim.bo.filetype ~= 'oil' then vim.cmd('sil! wa') end end, -- nested for write aucmds
   })
 
 require('run')
