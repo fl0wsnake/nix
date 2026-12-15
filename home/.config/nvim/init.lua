@@ -30,6 +30,7 @@ vim.keymap.set("", "<leader>y",
   Silent)
 vim.keymap.set("", "<leader>p", function() vim.cmd('e ' .. vim.fn.getreg('+')) end)
 vim.keymap.set("", "<c-s>", function()
+  if vim.bo[0].filetype == 'oil' then return end
   local dirname = vim.fn.expand('%:p:h')
   if vim.fn.isdirectory(dirname) == 0 then vim.fn.mkdir(dirname, 'p') end
   vim.cmd('sil! wa')
