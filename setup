@@ -55,6 +55,11 @@ paths=(
   ~/.gitconfig
   ~/.ignore # for ripgrep
   ~/.lesskey
+  ~/.local/bin/codex-profile
+  ~/.local/bin/cx1
+  ~/.local/bin/cx2
+  ~/.local/bin/cx3
+  ~/.codex
   ~/.local/share/applications
   ~/.local/share/lf/marks
   ~/.npmrc

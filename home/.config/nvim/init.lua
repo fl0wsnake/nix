@@ -30,9 +30,10 @@ vim.keymap.set("", "<leader>y",
   Silent)
 vim.keymap.set("", "<leader>p", function() vim.cmd('e ' .. vim.fn.getreg('+')) end)
 vim.keymap.set("", "<c-s>", function()
-  if vim.bo[0].filetype == 'oil' then return end
-  local dirname = vim.fn.expand('%:p:h')
-  if vim.fn.isdirectory(dirname) == 0 then vim.fn.mkdir(dirname, 'p') end
+  if vim.bo[0].filetype ~= 'oil' then
+    local dirname = vim.fn.expand('%:p:h')
+    if vim.fn.isdirectory(dirname) == 0 then vim.fn.mkdir(dirname, 'p') end
+  end
   vim.cmd('sil! wa')
 end)
 vim.api.nvim_create_autocmd("FocusLost",
@@ -250,6 +251,7 @@ vim.keymap.set('', "<leader>bs", function() vim.cmd('e ~/.config/sway/config') e
 vim.keymap.set('', "<leader>bw", function() vim.cmd('Wiki') end)
 vim.keymap.set('', "<leader>bz",
   function() if os.getenv('ZDOTDIR') then vim.cmd('e $ZDOTDIR/.zshrc') else vim.cmd('e ~/.zshrc') end end)
+vim.keymap.set('', "<leader>bt", function() vim.cmd('e $PROFILE_TRANSIENT') end)
 vim.keymap.set('', '<leader>bl', function() vim.cmd('e ~/.local/share/nvim/lazy') end)
 vim.keymap.set('', '<leader>bp', function() vim.cmd('e ~/.profile') end)
 

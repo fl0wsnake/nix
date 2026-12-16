@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+profile_name="${0##*/}"
+profile_name="${profile_name#codex-}"
+[[ "$profile_name" == "profile" ]] && {
+  echo "invoke via symlink codex-<profile>" >&2
+  exit 2
+}
+CODEX_HOME_SHARED="$HOME/.codex"
+codex_home_profile="$HOME/.codex-profiles/$profile_name"
+mkdir -p "$codex_home_profile"
+chmod 700 "$codex_home_profile"
+for file_shared in "$CODEX_HOME_SHARED"/*; do
+  [[ -e "$file_shared" ]] || continue
+  [[ "${file_shared##*/}" == auth.json ]] && continue
+  ln -sfn "$file_shared" "$codex_home_profile/${file_shared##*/}"
+done
+exec env CODEX_HOME="$codex_home_profile" codex "$@"
