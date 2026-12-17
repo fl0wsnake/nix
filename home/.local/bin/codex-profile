@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
-profile_name="${0##*/}"
-profile_name="${profile_name#codex-}"
-[[ "$profile_name" == "profile" ]] && {
-  echo "invoke via symlink codex-<profile>" >&2
+[[ -n "${CODEX_HOME:-}" ]] || {
+  echo "CODEX_HOME must be set before running codex-profile" >&2
   exit 2
 }
+
+case "$CODEX_HOME" in
+  "$HOME/.codex-profile/"*)
+    profile_name="${CODEX_HOME#"$HOME/.codex-profile/"}"
+    if [[ "$profile_name" != */* && ! -e "$CODEX_HOME" && -d "$HOME/.codex-profiles/$profile_name" ]]; then
+      mkdir -p "$(dirname "$CODEX_HOME")"
+      ln -s "$HOME/.codex-profiles/$profile_name" "$CODEX_HOME"
+    fi
+    ;;
+esac
+
+export CODEX_HOME
 CODEX_HOME_SHARED="$HOME/.codex"
-codex_home_profile="$HOME/.codex-profiles/$profile_name"
-mkdir -p "$codex_home_profile"
-chmod 700 "$codex_home_profile"
+mkdir -p "$CODEX_HOME"
+chmod 700 "$CODEX_HOME"
 for file_shared in "$CODEX_HOME_SHARED"/*; do
   [[ -e "$file_shared" ]] || continue
   [[ "${file_shared##*/}" == auth.json ]] && continue
-  ln -sfn "$file_shared" "$codex_home_profile/${file_shared##*/}"
+  ln -sfn "$file_shared" "$CODEX_HOME/${file_shared##*/}"
 done
-exec env CODEX_HOME="$codex_home_profile" codex "$@"
+exec codex "$@"

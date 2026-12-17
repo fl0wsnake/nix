@@ -5,31 +5,46 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import uuid
 from datetime import datetime, timezone
 
 
-codex_home = pathlib.Path.home() / ".codex"
 profile_names = {"cx1", "cx2", "cx3"}
-if len(sys.argv) < 2 or sys.argv[1] not in profile_names:
-    raise SystemExit(f"usage: {sys.argv[0]} cx1|cx2|cx3 [codex resume options]")
-
-profile_name = sys.argv[1]
-resume_options = sys.argv[2:]
-profile_home = pathlib.Path.home() / ".codex-profiles" / profile_name
-if not profile_home.is_dir():
-    raise SystemExit(f"profile does not exist: {profile_home}")
+home = pathlib.Path.home()
+if len(sys.argv) > 1 and sys.argv[1] in profile_names:
+    profile_name = sys.argv[1]
+    resume_options = sys.argv[2:]
+    profile_home = home / ".codex-profile" / profile_name
+    if not profile_home.is_dir():
+        legacy_profile_home = home / ".codex-profiles" / profile_name
+        if legacy_profile_home.is_dir():
+            profile_home = legacy_profile_home
+    if not profile_home.is_dir():
+        raise SystemExit(f"profile does not exist: {profile_home}")
+    codex_home = profile_home
+elif len(sys.argv) == 1 or sys.argv[1].startswith("-"):
+    code_home = os.environ.get("CODEX_HOME")
+    if not code_home:
+        raise SystemExit("CODEX_HOME is not set; select cx1/cx2/cx3 or set CODEX_HOME first")
+    profile_home = pathlib.Path(code_home).expanduser()
+    resume_options = sys.argv[1:]
+    codex_home = profile_home
+else:
+    raise SystemExit(f"usage: {sys.argv[0]} [cx1|cx2|cx3] [codex resume options]")
 
 profile_accounts = {}
 for name in profile_names:
-    try:
-        auth = json.loads((pathlib.Path.home() / ".codex-profiles" / name / "auth.json").read_text())
-        account_id = auth.get("tokens", {}).get("account_id")
-        if account_id:
-            profile_accounts[account_id] = name
-    except (OSError, json.JSONDecodeError, AttributeError):
-        continue
+    for profile_root in (home / ".codex-profile", home / ".codex-profiles"):
+        try:
+            auth = json.loads((profile_root / name / "auth.json").read_text())
+            account_id = auth.get("tokens", {}).get("account_id")
+            if account_id:
+                profile_accounts[account_id] = name
+                break
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
 
 state = {}
 state_path = codex_home / "state_5.sqlite"
@@ -78,29 +93,33 @@ ordered = sorted(sessions.values(), key=lambda session: session["updated_at_ms"]
 if not ordered:
     raise SystemExit(f"no rollout sessions found under {session_directory}")
 
-query = input("Search sessions (blank lists all, q quits): ").strip().casefold()
-if query == "q":
-    raise SystemExit(0)
-matches = [
-    session for session in ordered
-    if not query or query in " ".join((session["title"], session["cwd"], session["id"], session["owner"])).casefold()
-]
-if not matches:
-    raise SystemExit("no matching sessions")
+fzf = shutil.which("fzf")
+if not fzf:
+    raise SystemExit("fzf is not on PATH")
 
-for number, session in enumerate(matches, 1):
+choices = []
+for session in ordered:
     updated = datetime.fromtimestamp(session["updated_at_ms"] / 1000, timezone.utc).astimezone()
     title = session["title"][:76]
     cwd = session["cwd"] or "(unknown cwd)"
-    print(f"{number:>3}  {updated:%Y-%m-%d %H:%M}  {session['owner']:>5}  {cwd}  {title}")
+    fields = (title, f"{updated:%Y-%m-%d %H:%M}", session["owner"], cwd, session["id"])
+    choices.append("\t".join(field.replace("\t", " ").replace("\n", " ").replace("\r", " ") for field in fields))
 
-selection = input("Resume number (q quits): ").strip().casefold()
-if selection == "q":
+selection = subprocess.run(
+    [fzf, "--delimiter=\\t", "--prompt=resume> "],
+    input="\n".join(choices) + "\n",
+    text=True,
+    stdout=subprocess.PIPE,
+    check=False,
+)
+if selection.returncode in (1, 130):
     raise SystemExit(0)
-try:
-    selected = matches[int(selection) - 1]
-except (ValueError, IndexError):
-    raise SystemExit("invalid session number")
+if selection.returncode:
+    raise SystemExit(selection.returncode)
+selected_id = selection.stdout.rstrip("\n").rsplit("\t", 1)[-1]
+selected = next((session for session in ordered if session["id"] == selected_id), None)
+if selected is None:
+    raise SystemExit("fzf returned an unknown session")
 
 codex = shutil.which("codex")
 if not codex:
