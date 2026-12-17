@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import sys
+import uuid
+from datetime import datetime, timezone
+
+
+codex_home = pathlib.Path.home() / ".codex"
+profile_names = {"cx1", "cx2", "cx3"}
+if len(sys.argv) < 2 or sys.argv[1] not in profile_names:
+    raise SystemExit(f"usage: {sys.argv[0]} cx1|cx2|cx3 [codex resume options]")
+
+profile_name = sys.argv[1]
+resume_options = sys.argv[2:]
+profile_home = pathlib.Path.home() / ".codex-profiles" / profile_name
+if not profile_home.is_dir():
+    raise SystemExit(f"profile does not exist: {profile_home}")
+
+profile_accounts = {}
+for name in profile_names:
+    try:
+        auth = json.loads((pathlib.Path.home() / ".codex-profiles" / name / "auth.json").read_text())
+        account_id = auth.get("tokens", {}).get("account_id")
+        if account_id:
+            profile_accounts[account_id] = name
+    except (OSError, json.JSONDecodeError, AttributeError):
+        continue
+
+state = {}
+state_path = codex_home / "state_5.sqlite"
+if state_path.is_file():
+    connection = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    for row in connection.execute(
+        "select id, title, name, updated_at_ms, cwd, creator_account_id from threads"
+    ):
+        state[row["id"]] = dict(row)
+    connection.close()
+
+session_directory = codex_home / "sessions"
+rollout_id = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
+sessions = {}
+for path in session_directory.rglob("rollout-*.jsonl"):
+    match = rollout_id.search(path.stem)
+    if not match:
+        continue
+    session_id = match.group(1)
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        continue
+    try:
+        metadata = json.loads(path.open().readline()).get("payload", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        metadata = {}
+    row = state.get(session_id, {})
+    updated_at_ms = row.get("updated_at_ms") or int(path.stat().st_mtime * 1000)
+    title = row.get("name") or row.get("title") or metadata.get("title") or path.stem
+    cwd = row.get("cwd") or metadata.get("cwd") or ""
+    account_id = row.get("creator_account_id") or metadata.get("creator_account_id")
+    session = {
+        "id": session_id,
+        "updated_at_ms": updated_at_ms,
+        "title": " ".join(str(title).split()),
+        "cwd": str(cwd),
+        "owner": profile_accounts.get(account_id, "other"),
+    }
+    previous = sessions.get(session_id)
+    if previous is None or updated_at_ms >= previous["updated_at_ms"]:
+        sessions[session_id] = session
+
+ordered = sorted(sessions.values(), key=lambda session: session["updated_at_ms"], reverse=True)
+if not ordered:
+    raise SystemExit(f"no rollout sessions found under {session_directory}")
+
+query = input("Search sessions (blank lists all, q quits): ").strip().casefold()
+if query == "q":
+    raise SystemExit(0)
+matches = [
+    session for session in ordered
+    if not query or query in " ".join((session["title"], session["cwd"], session["id"], session["owner"])).casefold()
+]
+if not matches:
+    raise SystemExit("no matching sessions")
+
+for number, session in enumerate(matches, 1):
+    updated = datetime.fromtimestamp(session["updated_at_ms"] / 1000, timezone.utc).astimezone()
+    title = session["title"][:76]
+    cwd = session["cwd"] or "(unknown cwd)"
+    print(f"{number:>3}  {updated:%Y-%m-%d %H:%M}  {session['owner']:>5}  {cwd}  {title}")
+
+selection = input("Resume number (q quits): ").strip().casefold()
+if selection == "q":
+    raise SystemExit(0)
+try:
+    selected = matches[int(selection) - 1]
+except (ValueError, IndexError):
+    raise SystemExit("invalid session number")
+
+codex = shutil.which("codex")
+if not codex:
+    raise SystemExit("codex is not on PATH")
+environment = os.environ.copy()
+environment["CODEX_HOME"] = str(profile_home)
+os.execvpe(codex, [codex, "resume", *resume_options, selected["id"]], environment)

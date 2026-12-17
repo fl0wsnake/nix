@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+rsync -aHAX --remove-source-files "$1" "$2"
