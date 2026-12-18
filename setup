@@ -7,6 +7,10 @@
 
 ### Symlinks to this repo
 RICE_DIR="$(readlink -f "$(dirname "$0")")" || exit
+if ! command -v qbittorrent-rcc >/dev/null; then
+  echo "Missing qbittorrent-rcc; apply the NixOS configuration to install the theme build tool." >&2
+  exit 1
+fi
 
 # Cloud
 ln -sTv ~/.config/rclone/rclone.conf $SYNC/.config/rclone.conf 2>/dev/null
@@ -40,7 +44,7 @@ paths=(
   ~/.config/nnn/plugins
   ~/.config/nsxiv
   ~/.config/nvim
-  ~/.config/qBittorrent/themes/Nightseed-OLED.qbtheme
+  ~/.config/qBittorrent/themes/Nightseed-OLED
   ~/.config/rofi
   ~/.config/scripts
   ~/.config/starship.toml
@@ -87,6 +91,17 @@ printf "%s\n" "${paths[@]}" | while read -r path; do
       mv "$path" "$path_bac"
     fi
   fi
-  ln -sTvf "$path_bac" "$path" 2>/dev/null
+  ln -sTv "$path_bac" "$path" 2>/dev/null
 done
+
+QBITTORRENT_THEME_SOURCE="$HOME/.config/qBittorrent/themes/Nightseed-OLED"
+QBITTORRENT_THEME_OUTPUT="$HOME/.config/qBittorrent/themes/Nightseed-OLED.qbtheme"
+mkdir -p "$(dirname "$QBITTORRENT_THEME_OUTPUT")"
+QBITTORRENT_THEME_BUILD_OUTPUT="$(mktemp "$QBITTORRENT_THEME_OUTPUT.XXXXXX")" || exit
+if (cd "$QBITTORRENT_THEME_SOURCE" && qbittorrent-rcc --binary --no-zstd --compress-algo zlib -o "$QBITTORRENT_THEME_BUILD_OUTPUT" resources.qrc); then
+  mv -f "$QBITTORRENT_THEME_BUILD_OUTPUT" "$QBITTORRENT_THEME_OUTPUT" || exit
+else
+  rm -f "$QBITTORRENT_THEME_BUILD_OUTPUT"
+  exit 1
+fi
 echo "Done."

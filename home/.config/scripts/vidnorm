@@ -1,268 +1,564 @@
-#!/usr/bin/env bash
-# vidnorm - normalize the loudness of every audio track in video files.
-#
-# Usage:
-#   vidnorm <file-or-dir>...
-#
-# For each file argument, a normalized copy is written next to it as
-#   <name>_normalized.<ext>
-# For each directory argument, supported video files are normalized into a
-# sibling <dir>_normalized directory, preserving subdirectories and filenames.
-#
-# Supported input extensions: mkv, mp4, m4v, mov, avi, webm, ts, m2ts, flv,
-# wmv, mpg, mpeg (case-insensitive).
-#
-# ASSUMPTIONS / DESIGN NOTES
-# --------------------------
-# * Loudness target: integrated -16 LUFS, true peak -1.5 dBTP, loudness range
-#   (LRA) <= 11 LU. This is the common streaming/web target: a consistent
-#   "median" perceived level across files/seasons, with peaks safely below
-#   clipping and quiet/loud scene swings compressed into a sane range.
-#   Override with env vars NORM_I, NORM_TP, NORM_LRA if desired.
-# * Two-pass loudnorm per audio track:
-#     1. measure the track with loudnorm's JSON output;
-#     2. apply loudnorm with measured_* values and linear=false (dynamic
-#        mode) so that excessively wide loudness ranges (intermixed quiet and
-#        loud scenes) are actually compressed, not merely shifted up/down.
-#   linear=false is intentional: linear=true only applies one static gain per
-#   track and would leave quiet/loud scene contrast untouched.
-#   Two-pass dynamic mode also avoids single-pass loudnorm's target-offset
-#   inaccuracy and its audio pumping.
-# * Every audio track is measured and normalized independently to the same
-#   target, so different tracks/languages do not share a gain. Tracks that are
-#   silent/unmeasurable (e.g. -inf loudness) are copied untouched.
-# * Video streams are copied bit-for-bit (no re-encode, fast, no quality loss).
-#   Audio is necessarily re-encoded after filtering: AAC in every container
-#   (AAC is universally playable in mkv/mp4/etc.; even tracks that were
-#   originally better codecs are re-encoded to AAC). Bitrate is chosen per
-#   channel count: 96k mono, 192k stereo, 64k/channel for >2 channels
-#   (override with NORM_AUDIO_BITRATE, e.g. 192k, for all tracks).
-#   Subtitles are copied, except in mp4 where they are converted to mov_text
-#   (mp4 cannot hold most subtitle formats). Attachments are copied for mkv.
-#   Chapters and file-level metadata are copied. Data/timecode streams are
-#   dropped (they are not mapped) because re-muxing them across containers is
-#   unreliable. Cover art/video streams are preserved as video.
-# * Input files already ending in "_normalized" are skipped, as are inputs
-#   whose output file already exists (no overwrite / no double normalization).
-# * Directories are searched recursively, following symlinks given on the
-#   command line (-H) but not symlinks inside the tree.
-# * filenames are assumed to contain no newlines; spaces and other odd
-#   characters are handled safely (NUL-delimited find, quoted expansions).
-# * ffmpeg/ffprobe are required in PATH; bash 4+ is assumed.
-# * A track with a single audio stream is the normal case; multi-track files
-#   (e.g. dual-audio anime mkv) are fully supported.
-# * Loudness is measured over the whole track; very short (<~3 s) tracks may
-#   yield unreliable loudnorm measurements and fall back to being copied.
-# * For directory arguments, normalization runs sequentially; failures on one
-#   file are reported and do not stop the rest. A non-zero exit status is
-#   returned if any file failed.
-# * FFmpeg's per-file status is shown while measuring and writing each output.
-# * Output container == input container (same extension); codecs already
-#   compatible with the source container are assumed (video copy), so a file
-#   that somehow plays in its container can be remuxed back into it.
+#!/usr/bin/env python3
+"""Normalize every audio track in video files.
 
-set -uo pipefail
+Usage: vidnorm <file-or-dir>...
 
-# Loudness targets (env-overridable).
-TARGET_I="${NORM_I:--16}"
-TARGET_TP="${NORM_TP:--1.5}"
-TARGET_LRA="${NORM_LRA:-11}"
-AUDIO_BITRATE="${NORM_AUDIO_BITRATE:-192k}"
+Supported extensions: mkv, mp4, m4v, mov, avi, webm, ts, m2ts, flv, wmv, mpg,
+and mpeg, case-insensitive. With no arguments, newline-separated paths are read
+from non-interactive stdin.
 
-die() {
-  printf 'vidnorm: %s\n' "$*" >&2
-  exit 1
-}
+File arguments produce a sibling named ``*_normalized.<ext>``. Directory
+arguments are searched recursively and produce a sibling ``*_normalized``
+directory with the same relative paths. A directory symlink supplied as an
+argument is followed; symlinks inside the tree are not. Independent inputs run
+concurrently up to the number of CPUs available to this process.
 
-command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found in PATH"
-command -v ffprobe >/dev/null 2>&1 || die "ffprobe not found in PATH"
+Inputs whose stem already ends in ``_normalized`` and outputs that already
+exist are skipped; existing outputs are never overwritten. Unsupported files
+inside directories are ignored, while unsupported explicit file arguments are
+reported and skipped.
 
-is_supported_input() {
-  local f=${1,,}
-  case "$f" in
-  *.mkv | *.mp4 | *.m4v | *.mov | *.avi | *.webm | *.ts | *.m2ts | *.flv | *.wmv | *.mpg | *.mpeg) return 0 ;;
-  *) return 1 ;;
-  esac
-}
+Loudnorm targets default to -16 LUFS, -1.5 dBTP, and 11 LU LRA, overridable
+with NORM_I, NORM_TP, and NORM_LRA. Each audio track is measured and normalized
+independently over its full duration. Dynamic two-pass mode (linear=false) also
+compresses wide loudness ranges; unmeasurable or silent tracks are copied
+unchanged.
 
-# Extract a string/number field from loudnorm's JSON output.
-json_field() {
-  local json=$1 key=$2
-  sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" <<<"$json" | tail -n 1
-}
+Video and most subtitle streams are copied. Audio is re-encoded to AAC at
+96k mono, 192k stereo, or 64k per channel; NORM_AUDIO_BITRATE overrides this
+for all tracks. MP4-family subtitles become mov_text, and MKV attachments are
+copied. Chapters and file metadata are retained; data/timecode streams are
+dropped. Files with no audio are still remuxed without audio normalization.
 
-is_number() {
-  [[ $1 =~ ^-?[0-9]+([.][0-9]+)?$ ]]
-}
+Very short tracks may not yield usable measurements and are then copied
+unchanged. Video is stream-copied into the same container, so an incompatible
+source codec/container combination can fail. Processing continues after a
+file fails and exits nonzero if any file failed. Inputs on each detected
+rotational drive are processed one at a time; other drives can run concurrently.
+Outputs on the same rotational drive are staged on another filesystem when
+enough temporary space is available.
+NORM_JOBS sets the overall concurrency and disables the automatic per-drive
+limit. Python 3, ffmpeg, and ffprobe must be available. FFmpeg progress is
+shown during measurement; write progress reports output size and MiB/s.
+"""
 
-# Measure one audio stream. Prints a single line with
-#   I TP LRA THRESH OFFSET
-# or nothing if the stream could not be measured / is silent.
-measure_track() {
-  local input=$1 idx=$2 raw i tp lra thresh offset
-  raw=$(ffmpeg -hide_banner -nostdin -stats -i "$input" \
-    -map "0:a:$idx" \
-    -af "loudnorm=I=$TARGET_I:TP=$TARGET_TP:LRA=$TARGET_LRA:print_format=json" \
-    -f null - 2>&1 | tee /dev/stderr) || return 1
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
 
-  i=$(json_field "$raw" input_i)
-  tp=$(json_field "$raw" input_tp)
-  lra=$(json_field "$raw" input_lra)
-  thresh=$(json_field "$raw" input_thresh)
-  offset=$(json_field "$raw" target_offset)
 
-  is_number "$i" && is_number "$tp" && is_number "$lra" &&
-    is_number "$thresh" && is_number "$offset" || return 1
-  printf '%s %s %s %s %s\n' "$i" "$tp" "$lra" "$thresh" "$offset"
-}
+TARGET_I = os.environ.get("NORM_I") or "-16"
+TARGET_TP = os.environ.get("NORM_TP") or "-1.5"
+TARGET_LRA = os.environ.get("NORM_LRA") or "11"
+AUDIO_BITRATE = os.environ.get("NORM_AUDIO_BITRATE") or "192k"
+USE_AUDIO_BITRATE_OVERRIDE = bool(os.environ.get("NORM_AUDIO_BITRATE"))
 
-normalize_file() {
-  local input=$1
-  local dir base stem ext output
-  local probe n_tracks i
-  local -a ffargs=()
-  local -a track_sr=() track_ch=()
+SUPPORTED_EXTENSIONS = (
+    ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".ts", ".m2ts",
+    ".flv", ".wmv", ".mpg", ".mpeg",
+)
+NUMBER_PATTERN = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
+STDERR_LOCK = threading.Lock()
+MESSAGE_LOCK = threading.Lock()
 
-  dir=$(dirname -- "$input")
-  base=$(basename -- "$input")
-  stem=${base%.*}
-  ext=${base##*.}
-  local ext_lc=${ext,,}
 
-  # Skip files that are already normalized copies.
-  if [[ $stem == *_normalized ]]; then
-    printf 'skip (already normalized): %s\n' "$input"
+def report(message, error=False):
+    with MESSAGE_LOCK:
+        print(message, file=sys.stderr if error else sys.stdout, flush=True)
+
+
+def die(message):
+    report("vidnorm: " + message, error=True)
+    raise SystemExit(1)
+
+
+def is_supported_input(path):
+    return path.lower().endswith(SUPPORTED_EXTENSIONS)
+
+
+def output_path_for(input_path, explicit_output_path=""):
+    if explicit_output_path:
+        return explicit_output_path
+
+    input_directory = os.path.dirname(input_path) or "."
+    input_basename = os.path.basename(input_path)
+    if "." in input_basename:
+        stem, extension = input_basename.rsplit(".", 1)
+    else:
+        stem = extension = input_basename
+    return os.path.join(input_directory, f"{stem}_normalized.{extension}")
+
+
+def json_field(raw, key):
+    matches = re.findall(
+        r'"' + re.escape(key) + r'"[ \t]*:[ \t]*"([^"]*)"', raw
+    )
+    return matches[-1] if matches else ""
+
+
+def is_number(value):
+    return NUMBER_PATTERN.fullmatch(value) is not None
+
+
+def stream_measurement_output(chunk):
+    with STDERR_LOCK:
+        stderr_buffer = getattr(sys.stderr, "buffer", None)
+        if stderr_buffer is not None:
+            stderr_buffer.write(chunk)
+        else:
+            sys.stderr.write(chunk.decode(errors="replace"))
+        sys.stderr.flush()
+
+
+def measure_track(input_path, audio_index):
+    command = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-stats", "-i", input_path,
+        "-map", f"0:a:{audio_index}",
+        "-af", f"loudnorm=I={TARGET_I}:TP={TARGET_TP}:LRA={TARGET_LRA}:print_format=json",
+        "-f", "null", "-",
+    ]
+    try:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+    except OSError:
+        return None
+
+    output_chunks = []
+    while True:
+        chunk = process.stdout.read1(4096)
+        if not chunk:
+            break
+        output_chunks.append(chunk)
+        stream_measurement_output(chunk)
+
+    return_code = process.wait()
+    if return_code != 0:
+        return None
+
+    raw = b"".join(output_chunks).decode(errors="replace")
+    measurement = tuple(
+        json_field(raw, key)
+        for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    )
+    if not all(is_number(value) for value in measurement):
+        return None
+    return measurement
+
+
+def normalize_file(input_path, explicit_output_path=""):
+    base = os.path.basename(input_path)
+    if "." in base:
+        stem, extension = base.rsplit(".", 1)
+    else:
+        stem = extension = base
+    extension_lower = extension.lower()
+
+    if stem.endswith("_normalized"):
+        report(f"skip (already normalized): {input_path}")
+        return 0
+
+    output = output_path_for(input_path, explicit_output_path)
+    if os.path.exists(output):
+        report(f"skip (output exists): {output}")
+        return 0
+    try:
+        os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+    except OSError:
+        report(f"vidnorm: cannot create output directory for {output}", error=True)
+        return 1
+    output_directory = os.path.dirname(output) or "."
+    if not os.access(output_directory, os.W_OK):
+        report(f"vidnorm: output directory is not writable: {output_directory}", error=True)
+        return 1
+
+    probe_command = [
+        "ffprobe", "-v", "error", "-select_streams", "a",
+        "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0",
+        "--", input_path,
+    ]
+    try:
+        probe = subprocess.run(
+            probe_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        probe = None
+    if probe is None or probe.returncode != 0:
+        report(f"vidnorm: cannot probe {input_path}", error=True)
+        return 1
+
+    track_sample_rates = []
+    track_channels = []
+    probe_output = probe.stdout.decode(errors="replace")
+    for line in probe_output.splitlines():
+        sample_rate, separator, channels = line.partition(",")
+        if not sample_rate:
+            continue
+        track_sample_rates.append(sample_rate)
+        track_channels.append(channels if separator and channels else "2")
+
+    ffmpeg_args = [
+        "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
+        "-y", "-i", input_path,
+        "-map", "0:v?", "-map", "0:a?", "-map", "0:s?",
+        "-map_metadata", "0", "-map_chapters", "0", "-c:v", "copy",
+    ]
+
+    if extension_lower == "mkv":
+        ffmpeg_args.extend(["-map", "0:t?", "-c:s", "copy", "-c:t", "copy"])
+    elif extension_lower in ("mp4", "m4v", "mov"):
+        ffmpeg_args.extend(["-c:s", "mov_text"])
+    else:
+        ffmpeg_args.extend(["-c:s", "copy"])
+
+    for audio_index, (sample_rate, channel_text) in enumerate(
+        zip(track_sample_rates, track_channels)
+    ):
+        measurement = measure_track(input_path, audio_index)
+        if measurement is None:
+            report(
+                f"normalize: {base} [a:{audio_index}] unmeasurable/silent, copying stream"
+            )
+            ffmpeg_args.extend([f"-c:a:{audio_index}", "copy"])
+            continue
+
+        measured_i, measured_tp, measured_lra, measured_threshold, measured_offset = measurement
+        channels = int(channel_text or "2")
+        if USE_AUDIO_BITRATE_OVERRIDE:
+            bitrate = AUDIO_BITRATE
+        elif channels == 1:
+            bitrate = "96k"
+        elif channels == 2:
+            bitrate = "192k"
+        else:
+            bitrate = f"{64 * channels}k"
+
+        report(
+            f"normalize: {base} [a:{audio_index}] I={measured_i} TP={measured_tp} "
+            f"LRA={measured_lra} -> I={TARGET_I} TP={TARGET_TP} LRA={TARGET_LRA}"
+        )
+        ffmpeg_args.extend([
+            f"-filter:a:{audio_index}",
+            f"loudnorm=I={TARGET_I}:TP={TARGET_TP}:LRA={TARGET_LRA}:"
+            f"measured_I={measured_i}:measured_TP={measured_tp}:"
+            f"measured_LRA={measured_lra}:measured_thresh={measured_threshold}:"
+            f"offset={measured_offset}:linear=false",
+            f"-c:a:{audio_index}", "aac",
+            f"-b:a:{audio_index}", bitrate,
+        ])
+        if re.fullmatch(r"[0-9]+", sample_rate):
+            ffmpeg_args.extend([f"-ar:a:{audio_index}", sample_rate])
+
+    staging_output = ""
+    output_created = False
+    input_storage_key, input_rotational = storage_device_profile(input_path)
+    output_storage_key, _ = storage_device_profile(os.path.dirname(output) or ".")
+    if input_rotational and input_storage_key == output_storage_key:
+        input_size = os.path.getsize(input_path)
+        required_staging_space = input_size + max(512 * 1024**2, input_size // 20)
+        for staging_directory in dict.fromkeys(("/var/tmp", tempfile.gettempdir())):
+            staging_storage_key, staging_rotational = storage_device_profile(staging_directory)
+            if staging_storage_key == input_storage_key or staging_rotational is True:
+                continue
+            try:
+                if shutil.disk_usage(staging_directory).free < required_staging_space:
+                    continue
+                staging_descriptor, staging_output = tempfile.mkstemp(
+                    prefix="vidnorm-", suffix=f".{extension_lower}", dir=staging_directory
+                )
+                os.close(staging_descriptor)
+                break
+            except OSError:
+                if staging_output:
+                    try:
+                        os.remove(staging_output)
+                    except OSError:
+                        pass
+                staging_output = ""
+
+    ffmpeg_output = staging_output or output
+    if staging_output:
+        report(f"writing: {output} (staging on {os.path.dirname(staging_output)})")
+    else:
+        report(f"writing: {output}")
+    command = ["ffmpeg", *ffmpeg_args, "--", ffmpeg_output]
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+        report_time = time.monotonic()
+        previous_report_time = report_time
+        previous_written_bytes = 0
+        for progress_line in process.stdout:
+            progress_key, separator, progress_value = progress_line.rstrip().partition("=")
+            if not separator or progress_key != "total_size" or not progress_value.isdigit():
+                continue
+            current_time = time.monotonic()
+            if current_time - previous_report_time < 5:
+                continue
+            written_bytes = int(progress_value)
+            write_rate = max(0, written_bytes - previous_written_bytes) / (
+                (current_time - previous_report_time) * 1024**2
+            )
+            report(
+                f"writing progress: {written_bytes / 1024**2:.0f} MiB "
+                f"at {write_rate:.1f} MiB/s"
+            )
+            previous_report_time = current_time
+            previous_written_bytes = written_bytes
+        return_code = process.wait()
+    except OSError:
+        return_code = 1
+
+    if return_code == 0 and staging_output:
+        report(f"copying: {output}")
+        try:
+            with open(staging_output, "rb") as staged_file:
+                with open(output, "xb") as output_file:
+                    output_created = True
+                    shutil.copyfileobj(staged_file, output_file, length=1024 * 1024)
+        except FileExistsError:
+            report(f"skip (output exists): {output}")
+        except OSError as error:
+            report(f"vidnorm: cannot copy staged output to {output}: {error}", error=True)
+            return_code = 1
+
+    if staging_output:
+        try:
+            os.remove(staging_output)
+        except OSError:
+            pass
+
+    if return_code != 0:
+        report(f"vidnorm: FAILED: {input_path}", error=True)
+        if not staging_output or output_created:
+            try:
+                os.remove(output)
+            except OSError:
+                pass
+        return 1
     return 0
-  fi
 
-  output=${2:-"$dir/${stem}_normalized.$ext"}
-  if [[ -e $output ]]; then
-    printf 'skip (output exists): %s\n' "$output"
-    return 0
-  fi
-  if ! mkdir -p -- "$(dirname -- "$output")"; then
-    printf 'vidnorm: cannot create output directory for %s\n' "$output" >&2
-    return 1
-  fi
 
-  # Count audio streams; if none, just copy/remux? Still produce normalized
-  # copy with untouched streams (video copy, no audio filters).
-  probe=$(ffprobe -v error -select_streams a -show_entries stream=sample_rate,channels -of csv=p=0 -- "$input" 2>/dev/null) || {
-    printf 'vidnorm: cannot probe %s\n' "$input" >&2
-    return 1
-  }
-  n_tracks=0
-  while IFS=, read -r sr ch; do
-    [[ -n $sr ]] || continue
-    # ffprobe csv order follows stream order: sample_rate,channels
-    track_sr+=("$sr")
-    track_ch+=("${ch:-2}")
-    n_tracks=$((n_tracks + 1))
-  done <<<"$probe"
+def available_cpu_count():
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if process_cpu_count is not None:
+        return max(1, process_cpu_count() or 1)
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        try:
+            return max(1, len(sched_getaffinity(0)))
+        except OSError:
+            pass
+    return max(1, os.cpu_count() or 1)
 
-  ffargs=(-hide_banner -nostdin -stats -y -i "$input"
-    -map 0:v? -map 0:a? -map 0:s?
-    -map_metadata 0 -map_chapters 0
-    -c:v copy)
 
-  case "$ext_lc" in
-  mkv) ffargs+=(-map 0:t? -c:s copy -c:t copy) ;;
-  mp4 | m4v | mov) ffargs+=(-c:s mov_text) ;;
-  *) ffargs+=(-c:s copy) ;;
-  esac
+def storage_device_profile(path):
+    try:
+        device = os.stat(path).st_dev
+    except OSError:
+        return ("unknown", path), None
 
-  # Measure and build per-stream filters/codec options.
-  for ((i = 0; i < n_tracks; i++)); do
-    local meas
-    if meas=$(measure_track "$input" "$i") && [[ -n $meas ]]; then
-      local mi mtp mlra mthresh moffset
-      read -r mi mtp mlra mthresh moffset <<<"$meas"
-      # Bitrate heuristic: 96k mono, 192k stereo, 64k per channel otherwise.
-      local bitrate=$AUDIO_BITRATE
-      if [[ -z ${NORM_AUDIO_BITRATE:-} ]]; then
-        case "${track_ch[$i]:-2}" in
-        1) bitrate=96k ;;
-        2) bitrate=192k ;;
-        *) bitrate=$((64 * ${track_ch[$i]:-2}))k ;;
-        esac
-      fi
-      printf 'normalize: %s [a:%d] I=%s TP=%s LRA=%s -> I=%s TP=%s LRA=%s\n' \
-        "$base" "$i" "$mi" "$mtp" "$mlra" "$TARGET_I" "$TARGET_TP" "$TARGET_LRA"
-      # Keep source sample rate/channel layout; loudnorm internally upsamples
-      # to 192 kHz, so -ar restores the original rate to avoid 96 kHz output.
-      ffargs+=(
-        -filter:a:"$i" "loudnorm=I=$TARGET_I:TP=$TARGET_TP:LRA=$TARGET_LRA:measured_I=$mi:measured_TP=$mtp:measured_LRA=$mlra:measured_thresh=$mthresh:offset=$moffset:linear=false"
-        -c:a:"$i" aac -b:a:"$i" "$bitrate"
-      )
-      if [[ ${track_sr[$i]:-} =~ ^[0-9]+$ ]]; then
-        ffargs+=(-ar:a:"$i" "${track_sr[$i]}")
-      fi
-    else
-      printf 'normalize: %s [a:%d] unmeasurable/silent, copying stream\n' "$base" "$i"
-      ffargs+=(-c:a:"$i" copy)
-    fi
-  done
+    device_number = f"{os.major(device)}:{os.minor(device)}"
+    try:
+        block_path = Path("/sys/dev/block", device_number).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return ("filesystem", device_number), None
 
-  printf 'writing: %s\n' "$output"
-  if ! ffmpeg "${ffargs[@]}" -- "$output"; then
-    printf 'vidnorm: FAILED: %s\n' "$input" >&2
-    rm -f -- "$output"
-    return 1
-  fi
-  return 0
-}
+    backing_devices = {}
+    pending_devices = [block_path]
+    while pending_devices:
+        block_path = pending_devices.pop()
+        try:
+            slaves = list((block_path / "slaves").iterdir())
+        except OSError:
+            slaves = []
+        if slaves:
+            try:
+                pending_devices.extend(slave.resolve(strict=True) for slave in slaves)
+            except (OSError, RuntimeError):
+                return ("filesystem", device_number), None
+            continue
 
-args=("$@")
-if ((${#args[@]} == 0)) && [[ ! -t 0 ]]; then
-  while IFS= read -r line; do args+=("$line"); done
-fi
-if ((${#args[@]} == 0)); then
-  die "usage: vidnorm <file-or-dir>..."
-fi
+        for parent in (block_path, *block_path.parents):
+            try:
+                rotational = (parent / "queue" / "rotational").read_text().strip()
+            except OSError:
+                continue
+            if rotational in ("0", "1"):
+                backing_devices[str(parent)] = rotational == "1"
+                break
+        else:
+            backing_devices[str(block_path)] = None
 
-status=0
-input_files=()
-explicit_output_paths=()
-for path in "${args[@]}"; do
-  if [[ -d $path ]]; then
-    directory_argument=$path
-    while [[ $directory_argument != / && $directory_argument == */ ]]; do
-      directory_argument=${directory_argument%/}
-    done
-    [[ -n $directory_argument ]] || directory_argument=/
-    case "$directory_argument" in
-    .) output_root=./_normalized ;;
-    /) output_root=/_normalized ;;
-    *) output_root="${directory_argument}_normalized" ;;
-    esac
-    printf 'scanning: %s\n' "$path"
-    while IFS= read -r -d '' input_file; do
-      is_supported_input "$input_file" || continue
-      [[ -f $input_file ]] || continue
-      [[ $input_file == "$output_root"/* ]] && continue
-      case "$directory_argument" in
-      .) relative_path=${input_file#./} ;;
-      /) relative_path=${input_file#/} ;;
-      *) relative_path=${input_file#"$directory_argument"/} ;;
-      esac
-      input_files+=("$input_file")
-      explicit_output_paths+=("$output_root/$relative_path")
-    done < <(find -H -- "$directory_argument" -type f -print0)
-  elif [[ -f $path ]]; then
-    if ! is_supported_input "$path"; then
-      printf 'skip (unsupported format): %s\n' "$path" >&2
-      continue
-    fi
-    input_files+=("$path")
-    explicit_output_paths+=("")
-  else
-    printf 'vidnorm: no such file or directory: %s\n' "$path" >&2
-    status=1
-  fi
-done
+    storage_key = ("block", *sorted(backing_devices))
+    rotational_values = tuple(backing_devices.values())
+    if any(value is True for value in rotational_values):
+        rotational = True
+    elif any(value is None for value in rotational_values):
+        rotational = None
+    else:
+        rotational = False
+    return storage_key, rotational
 
-for ((input_file_index = 0; input_file_index < ${#input_files[@]}; input_file_index++)); do
-  normalize_file "${input_files[$input_file_index]}" "${explicit_output_paths[$input_file_index]}" || status=1
-done
 
-exit "$status"
+def process_input_group(input_group):
+    status = 0
+    for input_path, explicit_output_path in input_group:
+        if normalize_file(input_path, explicit_output_path) != 0:
+            status = 1
+    return status
+
+
+def main():
+    if shutil.which("ffmpeg") is None:
+        die("ffmpeg not found in PATH")
+    if shutil.which("ffprobe") is None:
+        die("ffprobe not found in PATH")
+
+    args = sys.argv[1:]
+    if not args and not sys.stdin.isatty():
+        while True:
+            input_line = sys.stdin.buffer.readline()
+            if not input_line or not input_line.endswith(b"\n"):
+                break
+            args.append(os.fsdecode(input_line[:-1]))
+    if not args:
+        die("usage: vidnorm <file-or-dir>...")
+
+    status = 0
+    input_files = []
+    explicit_output_paths = []
+
+    for path in args:
+        if os.path.isdir(path):
+            directory_argument = path
+            while directory_argument != "/" and directory_argument.endswith("/"):
+                directory_argument = directory_argument[:-1]
+            if not directory_argument:
+                directory_argument = "/"
+
+            if directory_argument == ".":
+                output_root = "./_normalized"
+            elif directory_argument == "/":
+                output_root = "/_normalized"
+            else:
+                output_root = directory_argument + "_normalized"
+
+            report(f"scanning: {path}")
+
+            def report_walk_error(error):
+                report(f"find: {error.filename}: {error.strerror}", error=True)
+
+            for current_directory, _, filenames in os.walk(
+                directory_argument, followlinks=False, onerror=report_walk_error
+            ):
+                for filename in filenames:
+                    input_file = os.path.join(current_directory, filename)
+                    if os.path.islink(input_file) or not os.path.isfile(input_file):
+                        continue
+                    if not is_supported_input(input_file):
+                        continue
+                    if input_file.startswith(output_root + os.sep):
+                        continue
+
+                    if directory_argument == ".":
+                        relative_path = input_file[2:] if input_file.startswith("./") else input_file
+                    elif directory_argument == "/":
+                        relative_path = input_file[1:] if input_file.startswith("/") else input_file
+                    else:
+                        directory_prefix = directory_argument + "/"
+                        relative_path = (
+                            input_file[len(directory_prefix):]
+                            if input_file.startswith(directory_prefix)
+                            else input_file
+                        )
+                    input_files.append(input_file)
+                    explicit_output_paths.append(os.path.join(output_root, relative_path))
+
+        elif os.path.isfile(path):
+            if not is_supported_input(path):
+                report(f"skip (unsupported format): {path}", error=True)
+                continue
+            input_files.append(path)
+            explicit_output_paths.append("")
+        else:
+            report(f"vidnorm: no such file or directory: {path}", error=True)
+            status = 1
+
+    input_groups = {}
+    for input_path, explicit_output_path in zip(input_files, explicit_output_paths):
+        output = output_path_for(input_path, explicit_output_path)
+        output_key = os.path.normcase(os.path.realpath(output))
+        input_groups.setdefault(output_key, []).append((input_path, explicit_output_path))
+
+    if input_groups:
+        norm_jobs_setting = os.environ.get("NORM_JOBS")
+        if norm_jobs_setting:
+            if not re.fullmatch(r"[1-9][0-9]*", norm_jobs_setting):
+                die("NORM_JOBS must be a positive integer")
+            max_workers = int(norm_jobs_setting)
+        else:
+            max_workers = available_cpu_count()
+
+        worker_count = min(max_workers, len(input_groups))
+        pending_groups = []
+        max_jobs_by_device = {}
+        for input_group in input_groups.values():
+            storage_key, rotational = storage_device_profile(input_group[0][0])
+            pending_groups.append((storage_key, input_group))
+            if storage_key not in max_jobs_by_device:
+                max_jobs_by_device[storage_key] = (
+                    max_workers if norm_jobs_setting or not rotational else 1
+                )
+
+        active_futures = {}
+        active_jobs_by_device = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+            while pending_groups or active_futures:
+                while len(active_futures) < worker_count and pending_groups:
+                    eligible_index = next(
+                        (
+                            index
+                            for index, (storage_key, _) in enumerate(pending_groups)
+                            if active_jobs_by_device.get(storage_key, 0)
+                            < max_jobs_by_device[storage_key]
+                        ),
+                        None,
+                    )
+                    if eligible_index is None:
+                        break
+
+                    storage_key, input_group = pending_groups.pop(eligible_index)
+                    future = executor.submit(process_input_group, input_group)
+                    active_futures[future] = storage_key
+                    active_jobs_by_device[storage_key] = (
+                        active_jobs_by_device.get(storage_key, 0) + 1
+                    )
+
+                if active_futures:
+                    completed_futures, _ = concurrent.futures.wait(
+                        active_futures,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for future in completed_futures:
+                        storage_key = active_futures.pop(future)
+                        active_jobs_by_device[storage_key] -= 1
+                        try:
+                            if future.result() != 0:
+                                status = 1
+                        except Exception as error:
+                            report(f"vidnorm: {error}", error=True)
+                            status = 1
+
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

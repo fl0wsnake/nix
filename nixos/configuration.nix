@@ -494,6 +494,9 @@ in
     vivaldi
     dropbox
     ### DEPS
+    (writeShellScriptBin "qbittorrent-rcc" ''
+      exec ${qt6Packages.qtbase}/libexec/rcc "$@"
+    '')
     chromium # for puppeteer
     mpv # for nnn previews
     libappindicator # for Dropbox
