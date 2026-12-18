@@ -41,13 +41,14 @@ edit-command-line() {
 zle -N edit-command-line
 
 zshrc-edit() {
-  if [ -f "$ZDOTDIR"/.zshrc ]; then
-    $EDITOR "$ZDOTDIR"/.zshrc
-    . "$ZDOTDIR"/.zshrc
+  ZSHRC=
+  if [[ -v $ZDOTDIR && -f "$ZDOTDIR/.zshrc" ]]; then
+    ZSHRC="$ZDOTDIR/.zshrc"
   else
-    $EDITOR ~/.zshrc
+    ZSHRC=~/.zshrc
   fi
-  . "$ZDOTDIR"/.zshrc
+  $EDITOR "$ZSHRC"
+  . "$ZSHRC"
 }
 zle -N zshrc-edit
 

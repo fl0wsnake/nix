@@ -23,10 +23,11 @@ sudo ln -sTv $RICE_DIR/nixos /etc/nixos 2>/dev/null
 # NOTE: don't add ~/.config/transmission/settings.json to this list, it has ever changing entries
 paths=(
   ~/.agents/AGENTS.md
+  ~/.agents/skills/cave
   ~/.bash_profile # to prevent tmux from running ~/.profile
   ~/.bashrc
   ~/.blerc
-  ~/.codex/AGENTS.md
+  ~/.codex/AGENTS.md # ~/.agents/AGENTS.md ignored by codex.
   ~/.config/GIMP/3.0/shortcutsrc
   ~/.config/alacritty
   ~/.config/eww
@@ -63,7 +64,6 @@ paths=(
   ~/.local/bin/cx1
   ~/.local/bin/cx2
   ~/.local/bin/cx3
-  ~/.codex
   ~/.local/share/applications
   ~/.local/share/lf/marks
   ~/.npmrc

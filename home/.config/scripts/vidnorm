@@ -1,369 +1,356 @@
 #!/usr/bin/env python3
-"""Normalize every audio track in video files.
+"""Normalize every measurable audio track in video files with FFmpeg loudnorm."""
 
-Usage: vidnorm <file-or-dir>...
+from __future__ import annotations
 
-Supported extensions: mkv, mp4, m4v, mov, avi, webm, ts, m2ts, flv, wmv, mpg,
-and mpeg, case-insensitive. With no arguments, newline-separated paths are read
-from non-interactive stdin.
-
-File arguments produce a sibling named ``*_normalized.<ext>``. Directory
-arguments are searched recursively and produce a sibling ``*_normalized``
-directory with the same relative paths. A directory symlink supplied as an
-argument is followed; symlinks inside the tree are not. Independent inputs run
-concurrently up to the number of CPUs available to this process.
-
-Inputs whose stem already ends in ``_normalized`` and outputs that already
-exist are skipped; existing outputs are never overwritten. Unsupported files
-inside directories are ignored, while unsupported explicit file arguments are
-reported and skipped.
-
-Loudnorm targets default to -16 LUFS, -1.5 dBTP, and 11 LU LRA, overridable
-with NORM_I, NORM_TP, and NORM_LRA. Each audio track is measured and normalized
-independently over its full duration. Dynamic two-pass mode (linear=false) also
-compresses wide loudness ranges; unmeasurable or silent tracks are copied
-unchanged.
-
-Video and most subtitle streams are copied. Audio is re-encoded to AAC at
-96k mono, 192k stereo, or 64k per channel; NORM_AUDIO_BITRATE overrides this
-for all tracks. MP4-family subtitles become mov_text, and MKV attachments are
-copied. Chapters and file metadata are retained; data/timecode streams are
-dropped. Files with no audio are still remuxed without audio normalization.
-
-Very short tracks may not yield usable measurements and are then copied
-unchanged. Video is stream-copied into the same container, so an incompatible
-source codec/container combination can fail. Processing continues after a
-file fails and exits nonzero if any file failed. Inputs on each detected
-rotational drive are processed one at a time; other drives can run concurrently.
-Outputs on the same rotational drive are staged on another filesystem when
-enough temporary space is available.
-NORM_JOBS sets the overall concurrency and disables the automatic per-drive
-limit. Python 3, ffmpeg, and ffprobe must be available. FFmpeg progress is
-shown during measurement; write progress reports output size and MiB/s.
-"""
-
+import argparse
+import atexit
 import concurrent.futures
+import json
+import math
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
-TARGET_I = os.environ.get("NORM_I") or "-16"
-TARGET_TP = os.environ.get("NORM_TP") or "-1.5"
-TARGET_LRA = os.environ.get("NORM_LRA") or "11"
-AUDIO_BITRATE = os.environ.get("NORM_AUDIO_BITRATE") or "192k"
-USE_AUDIO_BITRATE_OVERRIDE = bool(os.environ.get("NORM_AUDIO_BITRATE"))
+MIB = 1024**2
+GIB = 1024**3
+DEFAULT_EXTENSIONS = (".mkv", ".mp4")
+SUPPORTED_LAYOUTS = {
+    "mono", "stereo", "5.1", "5.1(side)", "7.1", "7.1(wide)", "7.1(wide-side)",
+}
+JUNK_NAMES = {
+    ".ds_store", "thumbs.db", "desktop.ini", "ehthumbs.db", "icon\r",
+    "__macosx",
+}
+LOSSLESS_CODECS = {
+    "alac", "ape", "flac", "mlp", "truehd", "tta", "wavpack",
+}
+MUXERS = {
+    ".mkv": ("matroska", "matroska"),
+    ".mp4": ("mp4", "mp4"),
+    ".m4v": ("mp4", "mp4"),
+    ".mov": ("mov", "mp4"),
+    ".webm": ("webm", "webm"),
+    ".avi": ("avi", "avi"),
+    ".ts": ("mpegts", "mpegts"),
+    ".m2ts": ("mpegts", "mpegts"),
+    ".flv": ("flv", "flv"),
+    ".wmv": ("asf", "asf"),
+    ".mpg": ("mpeg", "mpeg"),
+    ".mpeg": ("mpeg", "mpeg"),
+}
+ENCODER_FAMILY = {
+    "aac": "aac", "libfdk_aac": "aac", "alac": "alac", "flac": "flac",
+    "libopus": "opus", "opus": "opus", "libvorbis": "vorbis",
+    "vorbis": "vorbis", "libmp3lame": "mp3", "mp3": "mp3",
+    "ac3": "ac3", "eac3": "eac3", "mp2": "mp2", "pcm_s16le": "pcm",
+    "pcm_s24le": "pcm", "pcm_s32le": "pcm", "pcm_f32le": "pcm",
+}
 
-SUPPORTED_EXTENSIONS = (
-    ".mkv", ".mp4", ".m4v", ".mov", ".avi", ".webm", ".ts", ".m2ts",
-    ".flv", ".wmv", ".mpg", ".mpeg",
-)
-NUMBER_PATTERN = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
-STDERR_LOCK = threading.Lock()
-MESSAGE_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
+PROCESS_LOCK = threading.Lock()
+ACTIVE_PROCESSES: set[subprocess.Popen[str]] = set()
+CLEANUP_LOCK = threading.Lock()
+CLEANUP_PATHS: set[Path] = set()
+STOP_REQUESTED = threading.Event()
 
 
-def report(message, error=False):
-    with MESSAGE_LOCK:
+@dataclass(frozen=True)
+class AudioTrack:
+    audio_index: int
+    stream_index: int
+    codec_name: str
+    channels: int
+    channel_layout: str
+    sample_rate: int | None
+    bit_depth: int | None
+    duration: float | None
+
+
+@dataclass
+class Job:
+    source: Path
+    destination: Path
+    source_size: int
+    estimate: int
+    source_device: tuple[str, ...]
+    source_rotational: bool | None
+    destination_device: tuple[str, ...]
+    destination_rotational: bool | None
+    destination_probe_path: Path
+    free_bytes: int = 0
+    space_required: int = 0
+    space_error: str = ""
+
+    @property
+    def device_keys(self) -> set[tuple[str, ...]]:
+        return {self.source_device, self.destination_device}
+
+
+@dataclass
+class Measurement:
+    values: dict[str, str]
+
+    def number(self, key: str) -> float | None:
+        try:
+            value = float(self.values[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+
+@dataclass
+class ProcessingError(Exception):
+    message: str
+    stderr_tail: str = ""
+
+    def __str__(self) -> str:
+        return self.message
+
+
+@dataclass
+class ScratchManager:
+    directory: Path | None
+    budget: int
+    reserved: int = 0
+    run_directory: Path | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reserve(self, amount: int) -> bool:
+        if self.directory is None or amount <= 0:
+            return False
+        with self.lock:
+            if amount > self.budget - self.reserved:
+                return False
+            self.reserved += amount
+            return True
+
+    def release(self, amount: int) -> None:
+        with self.lock:
+            self.reserved = max(0, self.reserved - amount)
+
+    def path_for(self, destination: Path) -> Path:
+        with self.lock:
+            if self.directory is None:
+                raise ProcessingError("tmpfs staging was reserved without a scratch directory")
+            if self.run_directory is None:
+                self.run_directory = Path(tempfile.mkdtemp(
+                    prefix=f"vidnorm-{os.getpid()}-", dir=self.directory
+                ))
+                self.run_directory.chmod(0o700)
+                register_cleanup_path(self.run_directory)
+            handle, name = tempfile.mkstemp(
+                prefix=f".{destination.stem}.",
+                suffix=f".part{destination.suffix}",
+                dir=self.run_directory,
+            )
+            os.close(handle)
+            Path(name).unlink()
+            path = Path(name)
+            register_cleanup_path(path)
+            return path
+
+
+def report(message: str, *, error: bool = False) -> None:
+    with LOG_LOCK:
         print(message, file=sys.stderr if error else sys.stdout, flush=True)
 
 
-def die(message):
-    report("vidnorm: " + message, error=True)
-    raise SystemExit(1)
+def register_cleanup_path(path: Path) -> None:
+    with CLEANUP_LOCK:
+        CLEANUP_PATHS.add(path)
 
 
-def is_supported_input(path):
-    return path.lower().endswith(SUPPORTED_EXTENSIONS)
+def unregister_cleanup_path(path: Path) -> None:
+    with CLEANUP_LOCK:
+        CLEANUP_PATHS.discard(path)
 
 
-def output_path_for(input_path, explicit_output_path=""):
-    if explicit_output_path:
-        return explicit_output_path
-
-    input_directory = os.path.dirname(input_path) or "."
-    input_basename = os.path.basename(input_path)
-    if "." in input_basename:
-        stem, extension = input_basename.rsplit(".", 1)
-    else:
-        stem = extension = input_basename
-    return os.path.join(input_directory, f"{stem}_normalized.{extension}")
-
-
-def json_field(raw, key):
-    matches = re.findall(
-        r'"' + re.escape(key) + r'"[ \t]*:[ \t]*"([^"]*)"', raw
-    )
-    return matches[-1] if matches else ""
+def cleanup_registered_paths() -> None:
+    with CLEANUP_LOCK:
+        paths = tuple(CLEANUP_PATHS)
+        CLEANUP_PATHS.clear()
+    for path in paths:
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def is_number(value):
-    return NUMBER_PATTERN.fullmatch(value) is not None
+def stop_children(signum: int, _frame: Any) -> None:
+    STOP_REQUESTED.set()
+    with PROCESS_LOCK:
+        processes = tuple(ACTIVE_PROCESSES)
+    for process in processes:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    raise KeyboardInterrupt(f"received signal {signum}")
 
 
-def stream_measurement_output(chunk):
-    with STDERR_LOCK:
-        stderr_buffer = getattr(sys.stderr, "buffer", None)
-        if stderr_buffer is not None:
-            stderr_buffer.write(chunk)
-        else:
-            sys.stderr.write(chunk.decode(errors="replace"))
-        sys.stderr.flush()
+atexit.register(cleanup_registered_paths)
 
 
-def measure_track(input_path, audio_index):
-    command = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-stats", "-i", input_path,
-        "-map", f"0:a:{audio_index}",
-        "-af", f"loudnorm=I={TARGET_I}:TP={TARGET_TP}:LRA={TARGET_LRA}:print_format=json",
-        "-f", "null", "-",
-    ]
+def run_command(command: list[str], *, context: str) -> tuple[int, str, str]:
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
         )
-    except OSError:
-        return None
+    except OSError as error:
+        raise ProcessingError(f"cannot start {context}: {error}") from error
 
-    output_chunks = []
-    while True:
-        chunk = process.stdout.read1(4096)
-        if not chunk:
-            break
-        output_chunks.append(chunk)
-        stream_measurement_output(chunk)
+    with PROCESS_LOCK:
+        ACTIVE_PROCESSES.add(process)
+    try:
+        stdout, stderr = process.communicate()
+    finally:
+        with PROCESS_LOCK:
+            ACTIVE_PROCESSES.discard(process)
+    return process.returncode, stdout, stderr
 
-    return_code = process.wait()
-    if return_code != 0:
-        return None
 
-    raw = b"".join(output_chunks).decode(errors="replace")
-    measurement = tuple(
-        json_field(raw, key)
-        for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+def stderr_tail(stderr: str, *, max_lines: int = 18, max_chars: int = 5000) -> str:
+    lines = stderr.strip().splitlines()
+    tail = "\n".join(lines[-max_lines:])
+    return tail[-max_chars:]
+
+
+def path_has_normalized_component(path: Path) -> bool:
+    parts = path.parts
+    return any(part.endswith("_normalized") for part in parts) or (
+        path.is_file() and path.stem.endswith("_normalized")
     )
-    if not all(is_number(value) for value in measurement):
-        return None
-    return measurement
 
 
-def normalize_file(input_path, explicit_output_path=""):
-    base = os.path.basename(input_path)
-    if "." in base:
-        stem, extension = base.rsplit(".", 1)
-    else:
-        stem = extension = base
-    extension_lower = extension.lower()
+def is_junk_name(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered in JUNK_NAMES
+        or lowered.startswith("._")
+        or lowered.endswith(("~", ".part", ".partial", ".tmp"))
+        or ".vidnorm-" in lowered
+    )
 
-    if stem.endswith("_normalized"):
-        report(f"skip (already normalized): {input_path}")
-        return 0
 
-    output = output_path_for(input_path, explicit_output_path)
-    if os.path.exists(output):
-        report(f"skip (output exists): {output}")
-        return 0
-    try:
-        os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
-    except OSError:
-        report(f"vidnorm: cannot create output directory for {output}", error=True)
-        return 1
-    output_directory = os.path.dirname(output) or "."
-    if not os.access(output_directory, os.W_OK):
-        report(f"vidnorm: output directory is not writable: {output_directory}", error=True)
-        return 1
+def is_supported_video(path: Path, extensions: set[str]) -> bool:
+    return path.suffix.lower() in extensions
 
-    probe_command = [
-        "ffprobe", "-v", "error", "-select_streams", "a",
-        "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0",
-        "--", input_path,
-    ]
-    try:
-        probe = subprocess.run(
-            probe_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    except OSError:
-        probe = None
-    if probe is None or probe.returncode != 0:
-        report(f"vidnorm: cannot probe {input_path}", error=True)
-        return 1
 
-    track_sample_rates = []
-    track_channels = []
-    probe_output = probe.stdout.decode(errors="replace")
-    for line in probe_output.splitlines():
-        sample_rate, separator, channels = line.partition(",")
-        if not sample_rate:
+def sibling_output_for_file(source: Path) -> Path:
+    return source.with_name(f"{source.stem}_normalized{source.suffix}")
+
+
+def sibling_output_for_directory(source: Path) -> Path:
+    source = Path(os.path.abspath(source))
+    if source == Path(source.anchor):
+        return source / "_normalized"
+    return source.with_name(f"{source.name}_normalized")
+
+
+def discover_inputs(paths: list[str], extensions: set[str]) -> tuple[list[tuple[Path, Path]], list[str]]:
+    discovered: dict[str, tuple[Path, Path]] = {}
+    issues: list[str] = []
+
+    for raw_path in paths:
+        source = Path(os.path.abspath(os.path.expanduser(raw_path)))
+        if path_has_normalized_component(source):
+            report(f"skip (normalized path): {source}")
             continue
-        track_sample_rates.append(sample_rate)
-        track_channels.append(channels if separator and channels else "2")
+        if source.is_dir():
+            output_root = sibling_output_for_directory(source)
+            report(f"scanning: {source}")
 
-    ffmpeg_args = [
-        "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
-        "-y", "-i", input_path,
-        "-map", "0:v?", "-map", "0:a?", "-map", "0:s?",
-        "-map_metadata", "0", "-map_chapters", "0", "-c:v", "copy",
-    ]
+            def walk_error(error: OSError) -> None:
+                issues.append(f"cannot scan {error.filename}: {error.strerror}")
 
-    if extension_lower == "mkv":
-        ffmpeg_args.extend(["-map", "0:t?", "-c:s", "copy", "-c:t", "copy"])
-    elif extension_lower in ("mp4", "m4v", "mov"):
-        ffmpeg_args.extend(["-c:s", "mov_text"])
-    else:
-        ffmpeg_args.extend(["-c:s", "copy"])
-
-    for audio_index, (sample_rate, channel_text) in enumerate(
-        zip(track_sample_rates, track_channels)
-    ):
-        measurement = measure_track(input_path, audio_index)
-        if measurement is None:
-            report(
-                f"normalize: {base} [a:{audio_index}] unmeasurable/silent, copying stream"
-            )
-            ffmpeg_args.extend([f"-c:a:{audio_index}", "copy"])
-            continue
-
-        measured_i, measured_tp, measured_lra, measured_threshold, measured_offset = measurement
-        channels = int(channel_text or "2")
-        if USE_AUDIO_BITRATE_OVERRIDE:
-            bitrate = AUDIO_BITRATE
-        elif channels == 1:
-            bitrate = "96k"
-        elif channels == 2:
-            bitrate = "192k"
+            for current, directory_names, filenames in os.walk(
+                source, followlinks=False, onerror=walk_error
+            ):
+                current_path = Path(current)
+                directory_names[:] = [
+                    name for name in directory_names
+                    if not name.startswith(".")
+                    and not is_junk_name(name)
+                    and not name.endswith("_normalized")
+                    and not (current_path / name).is_symlink()
+                ]
+                for filename in filenames:
+                    candidate = current_path / filename
+                    if filename.startswith(".") or is_junk_name(filename):
+                        continue
+                    if candidate.stem.endswith("_normalized"):
+                        continue
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    if not is_supported_video(candidate, extensions):
+                        continue
+                    relative = candidate.relative_to(source)
+                    destination = output_root / relative.parent / (
+                        f"{candidate.stem}_normalized{candidate.suffix}"
+                    )
+                    key = os.path.normcase(os.path.abspath(destination))
+                    discovered.setdefault(key, (candidate, destination))
+        elif source.is_file():
+            if source.name.startswith(".") or is_junk_name(source.name):
+                report(f"skip (hidden or platform file): {source}")
+                continue
+            if not is_supported_video(source, extensions):
+                report(f"skip (unsupported extension): {source}")
+                continue
+            destination = sibling_output_for_file(source)
+            key = os.path.normcase(os.path.abspath(destination))
+            previous = discovered.get(key)
+            if previous is not None and previous[0] != source:
+                issues.append(f"multiple inputs map to {destination}")
+                continue
+            discovered.setdefault(key, (source, destination))
         else:
-            bitrate = f"{64 * channels}k"
+            issues.append(f"no such file or directory: {source}")
 
-        report(
-            f"normalize: {base} [a:{audio_index}] I={measured_i} TP={measured_tp} "
-            f"LRA={measured_lra} -> I={TARGET_I} TP={TARGET_TP} LRA={TARGET_LRA}"
-        )
-        ffmpeg_args.extend([
-            f"-filter:a:{audio_index}",
-            f"loudnorm=I={TARGET_I}:TP={TARGET_TP}:LRA={TARGET_LRA}:"
-            f"measured_I={measured_i}:measured_TP={measured_tp}:"
-            f"measured_LRA={measured_lra}:measured_thresh={measured_threshold}:"
-            f"offset={measured_offset}:linear=false",
-            f"-c:a:{audio_index}", "aac",
-            f"-b:a:{audio_index}", bitrate,
-        ])
-        if re.fullmatch(r"[0-9]+", sample_rate):
-            ffmpeg_args.extend([f"-ar:a:{audio_index}", sample_rate])
+    return list(discovered.values()), issues
 
-    staging_output = ""
-    output_created = False
-    input_storage_key, input_rotational = storage_device_profile(input_path)
-    output_storage_key, _ = storage_device_profile(os.path.dirname(output) or ".")
-    if input_rotational and input_storage_key == output_storage_key:
-        input_size = os.path.getsize(input_path)
-        required_staging_space = input_size + max(512 * 1024**2, input_size // 20)
-        for staging_directory in dict.fromkeys(("/var/tmp", tempfile.gettempdir())):
-            staging_storage_key, staging_rotational = storage_device_profile(staging_directory)
-            if staging_storage_key == input_storage_key or staging_rotational is True:
-                continue
-            try:
-                if shutil.disk_usage(staging_directory).free < required_staging_space:
-                    continue
-                staging_descriptor, staging_output = tempfile.mkstemp(
-                    prefix="vidnorm-", suffix=f".{extension_lower}", dir=staging_directory
-                )
-                os.close(staging_descriptor)
-                break
-            except OSError:
-                if staging_output:
-                    try:
-                        os.remove(staging_output)
-                    except OSError:
-                        pass
-                staging_output = ""
 
-    ffmpeg_output = staging_output or output
-    if staging_output:
-        report(f"writing: {output} (staging on {os.path.dirname(staging_output)})")
-    else:
-        report(f"writing: {output}")
-    command = ["ffmpeg", *ffmpeg_args, "--", ffmpeg_output]
+def nearest_existing_path(path: Path) -> Path:
+    current = path
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            return Path.cwd()
+        current = parent
+    return current
+
+
+def nearest_existing_directory(path: Path) -> Path:
+    current = nearest_existing_path(path)
+    if current.is_file():
+        current = current.parent
+    return current
+
+
+def storage_device_profile(path: Path) -> tuple[tuple[str, ...], bool | None]:
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
-        report_time = time.monotonic()
-        previous_report_time = report_time
-        previous_written_bytes = 0
-        for progress_line in process.stdout:
-            progress_key, separator, progress_value = progress_line.rstrip().partition("=")
-            if not separator or progress_key != "total_size" or not progress_value.isdigit():
-                continue
-            current_time = time.monotonic()
-            if current_time - previous_report_time < 5:
-                continue
-            written_bytes = int(progress_value)
-            write_rate = max(0, written_bytes - previous_written_bytes) / (
-                (current_time - previous_report_time) * 1024**2
-            )
-            report(
-                f"writing progress: {written_bytes / 1024**2:.0f} MiB "
-                f"at {write_rate:.1f} MiB/s"
-            )
-            previous_report_time = current_time
-            previous_written_bytes = written_bytes
-        return_code = process.wait()
+        device = nearest_existing_path(path).stat().st_dev
     except OSError:
-        return_code = 1
-
-    if return_code == 0 and staging_output:
-        report(f"copying: {output}")
-        try:
-            with open(staging_output, "rb") as staged_file:
-                with open(output, "xb") as output_file:
-                    output_created = True
-                    shutil.copyfileobj(staged_file, output_file, length=1024 * 1024)
-        except FileExistsError:
-            report(f"skip (output exists): {output}")
-        except OSError as error:
-            report(f"vidnorm: cannot copy staged output to {output}: {error}", error=True)
-            return_code = 1
-
-    if staging_output:
-        try:
-            os.remove(staging_output)
-        except OSError:
-            pass
-
-    if return_code != 0:
-        report(f"vidnorm: FAILED: {input_path}", error=True)
-        if not staging_output or output_created:
-            try:
-                os.remove(output)
-            except OSError:
-                pass
-        return 1
-    return 0
-
-
-def available_cpu_count():
-    process_cpu_count = getattr(os, "process_cpu_count", None)
-    if process_cpu_count is not None:
-        return max(1, process_cpu_count() or 1)
-    sched_getaffinity = getattr(os, "sched_getaffinity", None)
-    if sched_getaffinity is not None:
-        try:
-            return max(1, len(sched_getaffinity(0)))
-        except OSError:
-            pass
-    return max(1, os.cpu_count() or 1)
-
-
-def storage_device_profile(path):
-    try:
-        device = os.stat(path).st_dev
-    except OSError:
-        return ("unknown", path), None
+        return ("unknown", str(path)), None
 
     device_number = f"{os.major(device)}:{os.minor(device)}"
     try:
@@ -371,12 +358,12 @@ def storage_device_profile(path):
     except (OSError, RuntimeError):
         return ("filesystem", device_number), None
 
-    backing_devices = {}
+    backing_devices: dict[str, bool | None] = {}
     pending_devices = [block_path]
     while pending_devices:
-        block_path = pending_devices.pop()
+        current = pending_devices.pop()
         try:
-            slaves = list((block_path / "slaves").iterdir())
+            slaves = list((current / "slaves").iterdir())
         except OSError:
             slaves = []
         if slaves:
@@ -386,7 +373,7 @@ def storage_device_profile(path):
                 return ("filesystem", device_number), None
             continue
 
-        for parent in (block_path, *block_path.parents):
+        for parent in (current, *current.parents):
             try:
                 rotational = (parent / "queue" / "rotational").read_text().strip()
             except OSError:
@@ -395,170 +382,1315 @@ def storage_device_profile(path):
                 backing_devices[str(parent)] = rotational == "1"
                 break
         else:
-            backing_devices[str(block_path)] = None
+            backing_devices[str(current)] = None
 
-    storage_key = ("block", *sorted(backing_devices))
-    rotational_values = tuple(backing_devices.values())
-    if any(value is True for value in rotational_values):
-        rotational = True
-    elif any(value is None for value in rotational_values):
-        rotational = None
+    key = ("block", *sorted(backing_devices))
+    values = tuple(backing_devices.values())
+    if any(value is True for value in values):
+        return key, True
+    if any(value is None for value in values):
+        return key, None
+    return key, False
+
+
+def estimate_output_size(source_size: int) -> int:
+    return math.ceil(source_size * 1.02) + 16 * MIB
+
+
+def memory_available_bytes() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def unescape_mount_path(value: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def filesystem_type(path: Path) -> str | None:
+    candidate = Path(os.path.abspath(path))
+    matches: list[tuple[int, str]] = []
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        before, separator, after = line.partition(" - ")
+        if not separator:
+            continue
+        fields = before.split()
+        mount_fields = after.split()
+        if len(fields) < 5 or not mount_fields:
+            continue
+        mount = Path(unescape_mount_path(fields[4]))
+        try:
+            candidate.relative_to(mount)
+        except ValueError:
+            continue
+        matches.append((len(str(mount)), mount_fields[0]))
+    return max(matches)[1] if matches else None
+
+
+def choose_tmpfs_directory(override: str | None) -> tuple[Path | None, int]:
+    if override:
+        candidates = [Path(os.path.abspath(os.path.expanduser(override)))]
     else:
-        rotational = False
-    return storage_key, rotational
+        candidates = [Path("/dev/shm"), Path(tempfile.gettempdir())]
+        runtime_dir = Path(f"/run/user/{os.getuid()}")
+        candidates.append(runtime_dir)
+
+    seen: set[Path] = set()
+    memory_budget = memory_available_bytes() // 2
+    for candidate in candidates:
+        candidate = Path(os.path.abspath(candidate))
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        probe_path = nearest_existing_directory(candidate)
+        if filesystem_type(probe_path) not in ("tmpfs", "ramfs"):
+            continue
+        try:
+            free = shutil.disk_usage(probe_path).free
+        except OSError:
+            continue
+        budget = max(0, min(memory_budget, free - GIB))
+        if budget:
+            return (candidate if candidate.is_dir() else probe_path), budget
+    return None, 0
 
 
-def process_input_group(input_group):
-    status = 0
-    for input_path, explicit_output_path in input_group:
-        if normalize_file(input_path, explicit_output_path) != 0:
-            status = 1
-    return status
+def parse_probe(source: Path) -> dict[str, Any]:
+    command = [
+        "ffprobe", "-v", "error", "-show_streams", "-show_format", "-show_chapters",
+        "-of", "json", str(source),
+    ]
+    return_code, stdout, stderr = run_command(command, context=f"ffprobe for {source}")
+    if return_code != 0:
+        raise ProcessingError(f"ffprobe failed for {source}", stderr_tail(stderr))
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise ProcessingError(f"ffprobe returned invalid JSON for {source}", stderr_tail(stderr)) from error
+    if not isinstance(result, dict) or not isinstance(result.get("streams"), list):
+        raise ProcessingError(f"ffprobe returned incomplete stream data for {source}")
+    return result
 
 
-def main():
-    if shutil.which("ffmpeg") is None:
-        die("ffmpeg not found in PATH")
-    if shutil.which("ffprobe") is None:
-        die("ffprobe not found in PATH")
+def optional_int(value: Any) -> int | None:
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result > 0 else None
 
-    args = sys.argv[1:]
-    if not args and not sys.stdin.isatty():
-        while True:
-            input_line = sys.stdin.buffer.readline()
-            if not input_line or not input_line.endswith(b"\n"):
-                break
-            args.append(os.fsdecode(input_line[:-1]))
-    if not args:
-        die("usage: vidnorm <file-or-dir>...")
 
-    status = 0
-    input_files = []
-    explicit_output_paths = []
+def optional_float(value: Any) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) and result >= 0 else None
 
-    for path in args:
-        if os.path.isdir(path):
-            directory_argument = path
-            while directory_argument != "/" and directory_argument.endswith("/"):
-                directory_argument = directory_argument[:-1]
-            if not directory_argument:
-                directory_argument = "/"
 
-            if directory_argument == ".":
-                output_root = "./_normalized"
-            elif directory_argument == "/":
-                output_root = "/_normalized"
-            else:
-                output_root = directory_argument + "_normalized"
+def audio_tracks(probe: dict[str, Any]) -> list[AudioTrack]:
+    format_duration = optional_float(probe.get("format", {}).get("duration"))
+    result: list[AudioTrack] = []
+    for stream in probe["streams"]:
+        if stream.get("codec_type") != "audio":
+            continue
+        try:
+            stream_index = int(stream["index"])
+        except (KeyError, TypeError, ValueError):
+            raise ProcessingError("ffprobe returned an audio stream without a valid index")
+        bit_depth = optional_int(stream.get("bits_per_raw_sample")) or optional_int(
+            stream.get("bits_per_sample")
+        )
+        duration = optional_float(stream.get("duration"))
+        if duration is None:
+            duration = format_duration
+        result.append(AudioTrack(
+            audio_index=len(result),
+            stream_index=stream_index,
+            codec_name=str(stream.get("codec_name") or "unknown").lower(),
+            channels=optional_int(stream.get("channels")) or 0,
+            channel_layout=str(stream.get("channel_layout") or "unknown").lower(),
+            sample_rate=optional_int(stream.get("sample_rate")),
+            bit_depth=bit_depth,
+            duration=duration,
+        ))
+    return result
 
-            report(f"scanning: {path}")
 
-            def report_walk_error(error):
-                report(f"find: {error.filename}: {error.strerror}", error=True)
+def extract_loudnorm_objects(stderr: str) -> list[dict[str, str]]:
+    decoder = json.JSONDecoder()
+    objects: list[tuple[int | None, dict[str, str]]] = []
+    for match in re.finditer(r"\{", stderr):
+        try:
+            value, _ = decoder.raw_decode(stderr[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and "input_i" in value and "input_tp" in value:
+            instances = list(re.finditer(r"\[Parsed_loudnorm_(\d+)\s+@", stderr[:match.start()]))
+            instance = int(instances[-1].group(1)) if instances else None
+            objects.append((instance, {str(key): str(item) for key, item in value.items()}))
+    if objects and all(instance is not None for instance, _ in objects):
+        objects.sort(key=lambda item: item[0] or 0)
+    return [value for _instance, value in objects]
 
-            for current_directory, _, filenames in os.walk(
-                directory_argument, followlinks=False, onerror=report_walk_error
-            ):
-                for filename in filenames:
-                    input_file = os.path.join(current_directory, filename)
-                    if os.path.islink(input_file) or not os.path.isfile(input_file):
-                        continue
-                    if not is_supported_input(input_file):
-                        continue
-                    if input_file.startswith(output_root + os.sep):
-                        continue
 
-                    if directory_argument == ".":
-                        relative_path = input_file[2:] if input_file.startswith("./") else input_file
-                    elif directory_argument == "/":
-                        relative_path = input_file[1:] if input_file.startswith("/") else input_file
-                    else:
-                        directory_prefix = directory_argument + "/"
-                        relative_path = (
-                            input_file[len(directory_prefix):]
-                            if input_file.startswith(directory_prefix)
-                            else input_file
-                        )
-                    input_files.append(input_file)
-                    explicit_output_paths.append(os.path.join(output_root, relative_path))
+def target_tp_for(codec: str, override: str | None) -> str:
+    if override is not None:
+        return override
+    return "-1.5" if is_lossless_encoder(codec) else "-2.0"
 
-        elif os.path.isfile(path):
-            if not is_supported_input(path):
-                report(f"skip (unsupported format): {path}", error=True)
+
+def is_lossless_encoder(codec: str) -> bool:
+    family = ENCODER_FAMILY.get(codec, codec)
+    return family in LOSSLESS_CODECS or family == "pcm"
+
+
+def filter_number(value: str) -> str:
+    return format(float(value), ".6g")
+
+
+def loudnorm_filter(
+    *, target_i: str, target_tp: str, target_lra: str,
+    mode: str, dual_mono: bool, measured: Measurement | None = None,
+) -> str:
+    options = [
+        f"I={filter_number(target_i)}", f"TP={filter_number(target_tp)}",
+        f"LRA={filter_number(target_lra)}", f"linear={'true' if mode == 'linear' else 'false'}",
+        f"dual_mono={'true' if dual_mono else 'false'}",
+    ]
+    if measured is not None:
+        for output_name, measured_name in (
+            ("measured_I", "input_i"), ("measured_TP", "input_tp"),
+            ("measured_LRA", "input_lra"), ("measured_thresh", "input_thresh"),
+            ("offset", "target_offset"),
+        ):
+            value = measured.number(measured_name)
+            if value is None:
+                raise ProcessingError(f"loudnorm measurement lacks finite {measured_name}")
+            options.append(f"{output_name}={format(value, '.6g')}")
+    options.append("print_format=json")
+    options.append("stats_file=/dev/stderr")
+    return "loudnorm=" + ":".join(options)
+
+
+def measure_track(
+    source: Path, track: AudioTrack, *, target_i: str, target_tp: str,
+    target_lra: str, dual_mono: bool,
+) -> Measurement:
+    filter_spec = loudnorm_filter(
+        target_i=target_i,
+        target_tp=target_tp,
+        target_lra=target_lra,
+        mode="linear",
+        dual_mono=dual_mono and track.channels == 1,
+    )
+    command = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
+        "-i", str(source), "-map", f"0:a:{track.audio_index}", "-vn", "-sn", "-dn",
+        "-af", filter_spec, "-f", "null", "-",
+    ]
+    return_code, _stdout, stderr = run_command(command, context=f"ffmpeg measurement for {source}")
+    if return_code != 0:
+        raise ProcessingError(
+            f"audio measurement failed for {source} [a:{track.audio_index}]",
+            stderr_tail(stderr),
+        )
+    objects = extract_loudnorm_objects(stderr)
+    if not objects:
+        return Measurement({})
+    return Measurement(objects[-1])
+
+
+def measurement_is_usable(measurement: Measurement, track: AudioTrack) -> bool:
+    if track.duration is not None and track.duration < 1.0:
+        return False
+    required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    return all(measurement.number(key) is not None for key in required)
+
+
+def mode_for_track(args: argparse.Namespace, measurement: Measurement) -> str:
+    if args.mode == "linear":
+        return "linear"
+    if args.mode == "dynamic":
+        return "dynamic"
+    range_value = measurement.number("input_lra")
+    if range_value is None or range_value > float(args.range_threshold):
+        return "dynamic"
+    return "linear"
+
+
+def encoder_for_track(track: AudioTrack, family: str, codec_override: str | None) -> str:
+    if codec_override:
+        return "libopus" if codec_override == "opus" else codec_override
+    if track.codec_name in LOSSLESS_CODECS or track.codec_name.startswith("pcm_"):
+        if family == "matroska":
+            return "flac"
+        if family == "mp4":
+            return "alac"
+        raise ProcessingError(
+            f"no default lossless audio encoder for the {family} container; use --codec"
+        )
+    if family in ("matroska", "mp4"):
+        return "aac"
+    if family == "webm":
+        raise ProcessingError("WebM requires an explicit --codec opus or --codec libvorbis")
+    raise ProcessingError(f"no default audio encoder for the {family} container; use --codec")
+
+
+def source_is_lossless(track: AudioTrack) -> bool:
+    return track.codec_name in LOSSLESS_CODECS or track.codec_name.startswith("pcm_")
+
+
+def codec_family(codec: str) -> str:
+    return ENCODER_FAMILY.get(codec, codec)
+
+
+def codec_supported_by_container(codec: str, family: str) -> bool:
+    encoded_family = codec_family(codec)
+    if family == "matroska":
+        return True
+    if family == "mp4":
+        return encoded_family in {"aac", "alac", "opus", "flac", "ac3", "eac3", "mp3"}
+    if family == "webm":
+        return encoded_family in {"opus", "vorbis"}
+    if family == "avi":
+        return encoded_family in {"mp3", "ac3", "pcm"}
+    if family == "mpegts":
+        return encoded_family in {"aac", "ac3", "eac3", "mp2", "mp3"}
+    if family == "flv":
+        return encoded_family in {"aac", "mp3"}
+    if family == "asf":
+        return encoded_family in {"mp3", "pcm"}
+    if family == "mpeg":
+        return encoded_family in {"mp2", "mp3"}
+    return False
+
+
+def validate_copy_compatibility(probe: dict[str, Any], family: str, source: Path) -> None:
+    streams = probe["streams"]
+    if family == "matroska":
+        return
+    if family == "mp4":
+        if any(stream.get("codec_type") == "attachment" for stream in streams):
+            raise ProcessingError(f"MP4 cannot preserve attachments from {source}")
+        for stream in streams:
+            if stream.get("codec_type") == "subtitle" and stream.get("codec_name") not in {
+                "mov_text", "tx3g",
+            }:
+                raise ProcessingError(
+                    f"MP4 cannot copy subtitle codec {stream.get('codec_name')} unchanged in {source}"
+                )
+        return
+    if family == "webm":
+        for stream in streams:
+            codec_type = stream.get("codec_type")
+            codec_name = stream.get("codec_name")
+            allowed = {
+                "video": {"vp8", "vp9", "av1"},
+                "audio": {"opus", "vorbis"},
+                "subtitle": {"webvtt"},
+            }
+            if codec_type in allowed and codec_name not in allowed[codec_type]:
+                raise ProcessingError(
+                    f"WebM cannot copy {codec_type} codec {codec_name} unchanged in {source}"
+                )
+            if codec_type in ("attachment", "data"):
+                raise ProcessingError(f"WebM cannot preserve {codec_type} streams from {source}")
+
+
+def default_bitrate(track: AudioTrack, codec: str) -> str:
+    family = codec_family(codec)
+    if family == "opus":
+        if track.channels <= 1:
+            return "96k"
+        if track.channels == 2:
+            return "160k"
+        if track.channels <= 6:
+            return "256k"
+        return "384k"
+    if track.channels <= 1:
+        return "96k"
+    if track.channels == 2:
+        return "192k"
+    if track.channels <= 6:
+        return "384k"
+    return "512k"
+
+
+def sample_format_for(track: AudioTrack, codec: str) -> str | None:
+    family = codec_family(codec)
+    if family == "flac":
+        return "s16" if track.bit_depth is not None and track.bit_depth <= 16 else "s32"
+    if family == "alac":
+        return "s16p" if track.bit_depth is not None and track.bit_depth <= 16 else "s32p"
+    if family == "pcm":
+        if track.bit_depth is None:
+            return None
+        if track.bit_depth is not None and track.bit_depth <= 16:
+            return "s16"
+        if track.bit_depth is not None and track.bit_depth <= 32:
+            return "s32"
+        return "dbl"
+    return None
+
+
+def validate_track_encoder_compatibility(track: AudioTrack, codec: str) -> None:
+    family = codec_family(codec)
+    if track.sample_rate is not None:
+        if family == "aac" and track.sample_rate not in {
+            7350, 8000, 11025, 12000, 16000, 22050, 24000,
+            32000, 44100, 48000, 64000, 88200, 96000,
+        }:
+            raise ProcessingError(
+                f"AAC cannot preserve the {track.sample_rate} Hz sample rate on audio stream {track.stream_index}"
+            )
+        if family == "opus" and track.sample_rate not in {8000, 12000, 16000, 24000, 48000}:
+            raise ProcessingError(
+                f"Opus cannot preserve the {track.sample_rate} Hz sample rate on audio stream {track.stream_index}"
+            )
+    if family in {"flac", "alac"} and track.bit_depth is not None and track.bit_depth > 32:
+        raise ProcessingError(
+            f"{codec} cannot preserve {track.bit_depth}-bit audio on stream {track.stream_index}"
+        )
+
+
+def target_number(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a number") from error
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("must be finite")
+    return number
+
+
+def positive_integer(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def bitrate_value(value: str) -> str:
+    if not re.fullmatch(r"[1-9][0-9]*(?:\.[0-9]+)?[kKmM]?", value):
+        raise argparse.ArgumentTypeError("use a positive bitrate such as 192k")
+    return value
+
+
+def extensions_value(raw_values: list[str] | None) -> set[str]:
+    if raw_values is None:
+        return set(DEFAULT_EXTENSIONS)
+    result: set[str] = set()
+    for raw in raw_values:
+        for part in raw.split(","):
+            value = part.strip().lower()
+            if not value:
                 continue
-            input_files.append(path)
-            explicit_output_paths.append("")
+            result.add(value if value.startswith(".") else f".{value}")
+    if not result:
+        raise ValueError("--extensions must include at least one extension")
+    return result
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="normalize-video.py",
+        description="Normalize every measurable audio track in MKV and MP4 video files.",
+    )
+    parser.add_argument("paths", nargs="*", help="video files and directories to process")
+    parser.add_argument("--target-i", default="-16", type=target_number, help="integrated loudness target in LUFS (default: -16)")
+    parser.add_argument("--target-tp", type=target_number, help="true peak target in dBTP; default is -2.0 lossy and -1.5 lossless")
+    parser.add_argument("--target-lra", default="11", type=target_number, help="dynamic loudness range target in LU (default: 11)")
+    parser.add_argument("--range-threshold", default="20", type=target_number, help="use dynamic mode above this measured range (default: 20 LU)")
+    parser.add_argument("--mode", choices=("auto", "linear", "dynamic"), default="auto")
+    parser.add_argument("--codec", help="audio encoder override; use opus as shorthand for libopus")
+    parser.add_argument("--bitrate", type=bitrate_value, help="audio bitrate override for lossy encoders, such as 192k")
+    parser.add_argument("--jobs", type=positive_integer, help="maximum concurrent files (automatic maximum: 8)")
+    parser.add_argument("--temp-dir", help="tmpfs directory for staging on rotational or unknown storage")
+    parser.add_argument("--extensions", action="append", help="video extensions, comma-separated; repeatable (default: mkv,mp4)")
+    parser.add_argument("--force", action="store_true", help="replace existing normalized outputs")
+    parser.add_argument("--dry-run", action="store_true", help="show discovery, staging and space plans without writing")
+    parser.add_argument("--verify", action="store_true", help="re-measure normalized tracks before commit")
+    parser.add_argument("--dual-mono", action="store_true", help="treat mono audio as dual mono during loudness measurement")
+    parser.add_argument("--skip-no-audio", action="store_true", help="skip files that contain no audio tracks")
+    parser.add_argument("--json-report", metavar="PATH", help="write a JSON processing report")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print additional planning details")
+    return parser
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> set[str]:
+    try:
+        extensions = extensions_value(args.extensions)
+    except ValueError as error:
+        parser.error(str(error))
+    if not args.paths:
+        parser.error("provide one or more file or directory paths")
+    if not -70 <= args.target_i <= -5:
+        parser.error("--target-i must be between -70 and -5 LUFS")
+    if args.target_tp is not None and not -9 <= args.target_tp <= 0:
+        parser.error("--target-tp must be between -9 and 0 dBTP")
+    if not 1 <= args.target_lra <= 50:
+        parser.error("--target-lra must be between 1 and 50 LU")
+    if not 0 <= args.range_threshold <= 50:
+        parser.error("--range-threshold must be between 0 and 50 LU")
+    if args.codec is not None and not re.fullmatch(r"[A-Za-z0-9_]+", args.codec):
+        parser.error("--codec must be an FFmpeg encoder name")
+    if args.codec == "copy":
+        parser.error("--codec copy cannot be used because normalized tracks must be re-encoded")
+    return extensions
+
+
+def create_jobs(pairs: list[tuple[Path, Path]]) -> tuple[list[Job], list[str]]:
+    jobs: list[Job] = []
+    issues: list[str] = []
+    for source, destination in pairs:
+        try:
+            source_size = source.stat().st_size
+        except OSError as error:
+            issues.append(f"cannot stat {source}: {error}")
+            continue
+        source_device, source_rotational = storage_device_profile(source)
+        destination_probe_path = nearest_existing_directory(destination.parent)
+        destination_device, destination_rotational = storage_device_profile(destination_probe_path)
+        jobs.append(Job(
+            source=source,
+            destination=destination,
+            source_size=source_size,
+            estimate=estimate_output_size(source_size),
+            source_device=source_device,
+            source_rotational=source_rotational,
+            destination_device=destination_device,
+            destination_rotational=destination_rotational,
+            destination_probe_path=destination_probe_path,
+        ))
+    return jobs, issues
+
+
+def prepare_space_checks(jobs: list[Job], *, force: bool) -> None:
+    groups: dict[tuple[str, ...], list[Job]] = {}
+    for job in jobs:
+        if job.destination.exists() and not force:
+            continue
+        groups.setdefault(job.destination_device, []).append(job)
+    for group in groups.values():
+        required_outputs = sum(job.estimate for job in group)
+        margin = max(256 * MIB, required_outputs // 20)
+        required = required_outputs + margin
+        try:
+            free = shutil.disk_usage(group[0].destination_probe_path).free
+        except OSError as error:
+            free = 0
+            reason = f"cannot check free space: {error}"
         else:
-            report(f"vidnorm: no such file or directory: {path}", error=True)
-            status = 1
-
-    input_groups = {}
-    for input_path, explicit_output_path in zip(input_files, explicit_output_paths):
-        output = output_path_for(input_path, explicit_output_path)
-        output_key = os.path.normcase(os.path.realpath(output))
-        input_groups.setdefault(output_key, []).append((input_path, explicit_output_path))
-
-    if input_groups:
-        norm_jobs_setting = os.environ.get("NORM_JOBS")
-        if norm_jobs_setting:
-            if not re.fullmatch(r"[1-9][0-9]*", norm_jobs_setting):
-                die("NORM_JOBS must be a positive integer")
-            max_workers = int(norm_jobs_setting)
-        else:
-            max_workers = available_cpu_count()
-
-        worker_count = min(max_workers, len(input_groups))
-        pending_groups = []
-        max_jobs_by_device = {}
-        for input_group in input_groups.values():
-            storage_key, rotational = storage_device_profile(input_group[0][0])
-            pending_groups.append((storage_key, input_group))
-            if storage_key not in max_jobs_by_device:
-                max_jobs_by_device[storage_key] = (
-                    max_workers if norm_jobs_setting or not rotational else 1
+            reason = ""
+        for job in group:
+            job.free_bytes = free
+            job.space_required = required
+            if reason:
+                job.space_error = reason
+            elif free < required:
+                job.space_error = (
+                    f"insufficient destination space on {job.destination_probe_path}: "
+                    f"need {required} bytes for pending outputs, have {free}"
                 )
 
-        active_futures = {}
-        active_jobs_by_device = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
-            while pending_groups or active_futures:
-                while len(active_futures) < worker_count and pending_groups:
-                    eligible_index = next(
-                        (
-                            index
-                            for index, (storage_key, _) in enumerate(pending_groups)
-                            if active_jobs_by_device.get(storage_key, 0)
-                            < max_jobs_by_device[storage_key]
-                        ),
-                        None,
-                    )
-                    if eligible_index is None:
-                        break
 
-                    storage_key, input_group = pending_groups.pop(eligible_index)
-                    future = executor.submit(process_input_group, input_group)
-                    active_futures[future] = storage_key
-                    active_jobs_by_device[storage_key] = (
-                        active_jobs_by_device.get(storage_key, 0) + 1
-                    )
+def device_limits(jobs: list[Job], args: argparse.Namespace) -> tuple[int, dict[tuple[str, ...], int]]:
+    configured = args.jobs if args.jobs is not None else 8
+    global_limit = min(configured, 8, max(1, len(jobs)))
+    rotational_by_device: dict[tuple[str, ...], bool | None] = {}
+    for job in jobs:
+        for key, rotational in (
+            (job.source_device, job.source_rotational),
+            (job.destination_device, job.destination_rotational),
+        ):
+            if key not in rotational_by_device:
+                rotational_by_device[key] = rotational
+            elif rotational is True or rotational_by_device[key] is True:
+                rotational_by_device[key] = True
+            elif rotational is None or rotational_by_device[key] is None:
+                rotational_by_device[key] = None
+            else:
+                rotational_by_device[key] = False
+    per_device: dict[tuple[str, ...], int] = {}
+    for key, rotational in rotational_by_device.items():
+        if rotational is False:
+            per_device[key] = global_limit
+        elif args.jobs is None:
+            per_device[key] = 1
+        else:
+            per_device[key] = min(global_limit, 2)
+    return global_limit, per_device
 
-                if active_futures:
-                    completed_futures, _ = concurrent.futures.wait(
-                        active_futures,
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    for future in completed_futures:
-                        storage_key = active_futures.pop(future)
-                        active_jobs_by_device[storage_key] -= 1
+
+def acquire_output_lock(destination: Path) -> Path | None:
+    lock_path = destination.with_name(f".{destination.name}.vidnorm.lock")
+    for _attempt in range(2):
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                owner_pid = int(lock_path.read_text(encoding="ascii").strip())
+                os.kill(owner_pid, 0)
+            except ProcessLookupError:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    return None
+                continue
+            except (OSError, ValueError):
+                return None
+            return None
+        except OSError as error:
+            raise ProcessingError(f"cannot create output lock for {destination}: {error}") from error
+        register_cleanup_path(lock_path)
+        try:
+            with os.fdopen(descriptor, "w", encoding="ascii") as lock_file:
+                lock_file.write(f"{os.getpid()}\n")
+                lock_file.flush()
+                os.fsync(lock_file.fileno())
+        except OSError as error:
+            lock_path.unlink(missing_ok=True)
+            unregister_cleanup_path(lock_path)
+            raise ProcessingError(f"cannot write output lock for {destination}: {error}") from error
+        return lock_path
+    return None
+
+
+def hidden_part_path(destination: Path) -> Path:
+    handle, name = tempfile.mkstemp(
+        prefix=f".{destination.stem}.",
+        suffix=f".vidnorm-part{destination.suffix}",
+        dir=destination.parent,
+    )
+    os.close(handle)
+    path = Path(name)
+    register_cleanup_path(path)
+    return path
+
+
+def fsync_file(path: Path) -> None:
+    with path.open("rb") as staged:
+        os.fsync(staged.fileno())
+
+
+def fsync_directory(path: Path) -> None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def copy_to_part(
+    source: Path,
+    part: Path,
+    input_path: Path,
+    *,
+    preserve_mode: bool = True,
+) -> None:
+    with source.open("rb") as input_file, part.open("wb") as output_file:
+        shutil.copyfileobj(input_file, output_file, length=4 * MIB)
+        output_file.flush()
+        os.fsync(output_file.fileno())
+    if preserve_mode:
+        try:
+            os.chmod(part, stat.S_IMODE(input_path.stat().st_mode) & 0o777)
+        except OSError:
+            pass
+
+
+def commit_part(part: Path, destination: Path, *, force: bool) -> bool:
+    if destination.exists() and not force:
+        return False
+    os.replace(part, destination)
+    unregister_cleanup_path(part)
+    fsync_directory(destination.parent)
+    return True
+
+
+def choose_target_format(path: Path) -> tuple[str, str]:
+    try:
+        return MUXERS[path.suffix.lower()]
+    except KeyError as error:
+        raise ProcessingError(
+            f"no output muxer is configured for {path.suffix or 'extensionless'} files"
+        ) from error
+
+
+def make_result(source: Path, destination: Path, status: str, **values: Any) -> dict[str, Any]:
+    result = {
+        "input": str(source),
+        "output": str(destination),
+        "status": status,
+    }
+    result.update(values)
+    return result
+
+
+def audio_stream_layout_error(tracks: list[AudioTrack]) -> str | None:
+    for track in tracks:
+        if track.channel_layout not in SUPPORTED_LAYOUTS:
+            return (
+                f"unsupported audio layout {track.channel_layout!r} "
+                f"({track.channels} channels) on stream {track.stream_index}"
+            )
+    return None
+
+
+def build_apply_command(
+    source: Path,
+    staging_path: Path,
+    tracks: list[AudioTrack],
+    decisions: list[dict[str, Any]],
+    muxer: str,
+) -> list[str]:
+    command = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
+        "-y", "-i", str(source), "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
+        "-copy_unknown",
+        "-c", "copy",
+    ]
+    for track, decision in zip(tracks, decisions):
+        if not decision["normalize"]:
+            continue
+        audio_index = track.audio_index
+        command.extend([
+            f"-filter:a:{audio_index}", decision["filter"],
+            f"-c:a:{audio_index}", decision["codec"],
+            f"-threads:a:{audio_index}", "1",
+        ])
+        if track.sample_rate is not None:
+            command.extend([f"-ar:a:{audio_index}", str(track.sample_rate)])
+        if track.channel_layout != "unknown":
+            command.extend([f"-ch_layout:a:{audio_index}", track.channel_layout])
+        sample_format = sample_format_for(track, decision["codec"])
+        if sample_format is not None:
+            command.extend([f"-sample_fmt:a:{audio_index}", sample_format])
+        if is_lossless_encoder(decision["codec"]) and track.bit_depth is not None:
+            command.extend([f"-bits_per_raw_sample:a:{audio_index}", str(track.bit_depth)])
+        if not is_lossless_encoder(decision["codec"]):
+            command.extend([f"-b:a:{audio_index}", decision["bitrate"]])
+    command.extend(["-f", muxer, str(staging_path)])
+    return command
+
+
+def make_decisions(
+    source: Path,
+    tracks: list[AudioTrack],
+    args: argparse.Namespace,
+    container_family: str | None,
+) -> list[dict[str, Any]]:
+    decisions: list[dict[str, Any]] = []
+    for track in tracks:
+        if args.codec:
+            measurement_codec = "libopus" if args.codec == "opus" else args.codec
+        else:
+            measurement_codec = "flac" if source_is_lossless(track) else "aac"
+        target_tp = target_tp_for(
+            measurement_codec,
+            str(args.target_tp) if args.target_tp is not None else None,
+        )
+        if track.duration is not None and track.duration < 1.0:
+            report(
+                f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+            )
+            decisions.append({
+                "normalize": False,
+                "codec": track.codec_name,
+                "target_tp": target_tp,
+                "measurement": Measurement({}),
+                "mode": "copy",
+                "bitrate": None,
+            })
+            continue
+        measurement = measure_track(
+            source,
+            track,
+            target_i=str(args.target_i),
+            target_tp=target_tp,
+            target_lra=str(args.target_lra),
+            dual_mono=args.dual_mono,
+        )
+        if not measurement_is_usable(measurement, track):
+            report(
+                f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+            )
+            decisions.append({
+                "normalize": False,
+                "codec": track.codec_name,
+                "target_tp": target_tp,
+                "measurement": measurement,
+                "mode": "copy",
+                "bitrate": None,
+            })
+            continue
+        if container_family is None:
+            raise ProcessingError(f"no output muxer is configured for {source.suffix or 'this extension'}")
+        codec = encoder_for_track(track, container_family, args.codec)
+        if not codec_supported_by_container(codec, container_family):
+            raise ProcessingError(
+                f"encoder {codec} is not compatible with the {container_family} output container"
+            )
+        validate_track_encoder_compatibility(track, codec)
+        target_tp = target_tp_for(codec, str(args.target_tp) if args.target_tp is not None else None)
+        mode = mode_for_track(args, measurement)
+        dual_mono = args.dual_mono and track.channels == 1
+        filter_lra = str(args.target_lra)
+        if mode == "linear":
+            measured_lra = measurement.number("input_lra") or 0.0
+            filter_lra = str(min(50.0, max(float(args.target_lra), measured_lra)))
+        filter_spec = loudnorm_filter(
+            target_i=str(args.target_i),
+            target_tp=target_tp,
+            target_lra=filter_lra,
+            mode=mode,
+            dual_mono=dual_mono,
+            measured=measurement,
+        )
+        bitrate = args.bitrate or default_bitrate(track, codec)
+        decision = {
+            "normalize": True,
+            "codec": codec,
+            "target_tp": target_tp,
+            "measurement": measurement,
+            "mode": mode,
+            "filter": filter_spec,
+            "bitrate": bitrate,
+        }
+        decisions.append(decision)
+        report(
+            f"measure: {source.name} [a:{track.audio_index}] "
+            f"I={measurement.values.get('input_i', 'n/a')} LUFS "
+            f"LRA={measurement.values.get('input_lra', 'n/a')} LU "
+            f"TP={measurement.values.get('input_tp', 'n/a')} dBTP; "
+            f"planned={mode}, codec={codec}, bitrate={bitrate if not is_lossless_encoder(codec) else 'lossless'}"
+        )
+    return decisions
+
+
+def verify_output(
+    staged_output: Path,
+    destination: Path,
+    tracks: list[AudioTrack],
+    decisions: list[dict[str, Any]],
+    args: argparse.Namespace,
+) -> list[dict[str, Any] | None]:
+    after: list[dict[str, Any] | None] = []
+    for track, decision in zip(tracks, decisions):
+        try:
+            measurement = measure_track(
+                staged_output,
+                track,
+                target_i=str(args.target_i),
+                target_tp=decision["target_tp"],
+                target_lra=str(args.target_lra),
+                dual_mono=args.dual_mono,
+            )
+        except ProcessingError as error:
+            report(f"warning: verification measurement unavailable for {destination.name} [a:{track.audio_index}]: {error}")
+            after.append(None)
+            continue
+        after.append(measurement.values)
+        if not decision["normalize"]:
+            continue
+        out_i = measurement.number("input_i")
+        out_tp = measurement.number("input_tp")
+        out_lra = measurement.number("input_lra")
+        if out_i is None or abs(out_i - float(args.target_i)) > 1.0:
+            report(f"warning: verification loudness is outside 1 LU for {destination.name} [a:{track.audio_index}]")
+        if out_tp is None or out_tp > float(decision["target_tp"]) + 0.5:
+            report(f"warning: verification true peak exceeds tolerance for {destination.name} [a:{track.audio_index}]")
+        actual_mode = decision.get("applied", {}).get("normalization_type", decision["mode"])
+        if actual_mode == "dynamic" and (
+            out_lra is None or out_lra > float(args.target_lra) + 1.0
+        ):
+            report(f"warning: verification loudness range exceeds tolerance for {destination.name} [a:{track.audio_index}]")
+    return after
+
+
+def track_report(
+    track: AudioTrack,
+    decision: dict[str, Any],
+    applied: dict[str, str] | None,
+    verified: dict[str, str] | None,
+) -> dict[str, Any]:
+    before = decision["measurement"].values
+    if verified:
+        after_i = verified.get("input_i")
+        after_lra = verified.get("input_lra")
+        after_tp = verified.get("input_tp")
+    else:
+        after = applied or {}
+        after_i = after.get("output_i")
+        after_lra = after.get("output_lra")
+        after_tp = after.get("output_tp")
+    return {
+        "audio_index": track.audio_index,
+        "stream_index": track.stream_index,
+        "codec_before": track.codec_name,
+        "codec_after": decision["codec"] if decision["normalize"] else track.codec_name,
+        "layout": track.channel_layout,
+        "sample_rate": track.sample_rate,
+        "bit_depth": track.bit_depth,
+        "target_tp": decision["target_tp"],
+        "mode": (
+            (applied or {}).get("normalization_type", "unknown")
+            if decision["normalize"] else "copy"
+        ),
+        "loudnorm": applied,
+        "copied_unchanged": not decision["normalize"],
+        "before": {
+            "integrated_lufs": before.get("input_i"),
+            "range_lu": before.get("input_lra"),
+            "true_peak_dbtp": before.get("input_tp"),
+        },
+        "after": {
+            "integrated_lufs": after_i,
+            "range_lu": after_lra,
+            "true_peak_dbtp": after_tp,
+        },
+    }
+
+
+def print_track_summary(source: Path, tracks: list[AudioTrack], reports: list[dict[str, Any]]) -> None:
+    for track, item in zip(tracks, reports):
+        before = item["before"]
+        after = item["after"]
+        report(
+            f"track: {source.name} [a:{track.audio_index}] "
+            f"I {before.get('integrated_lufs') or 'n/a'} -> {after.get('integrated_lufs') or 'n/a'} LUFS, "
+            f"LRA {before.get('range_lu') or 'n/a'} -> {after.get('range_lu') or 'n/a'} LU, "
+            f"TP {before.get('true_peak_dbtp') or 'n/a'} -> {after.get('true_peak_dbtp') or 'n/a'} dBTP, "
+            f"mode={item['mode']}"
+        )
+
+
+def process_job(
+    job: Job,
+    args: argparse.Namespace,
+    scratch: ScratchManager,
+    use_tmpfs: bool,
+) -> dict[str, Any]:
+    source = job.source
+    destination = job.destination
+    lock_path: Path | None = None
+    staged_path: Path | None = None
+    part_path: Path | None = None
+    reserved = use_tmpfs
+    try:
+        if STOP_REQUESTED.is_set():
+            return make_result(source, destination, "cancelled")
+        if job.space_error:
+            raise ProcessingError(job.space_error)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = acquire_output_lock(destination)
+        if lock_path is None:
+            report(f"skip (another vidnorm run holds the output lock): {destination}")
+            return make_result(source, destination, "skipped-locked")
+        if destination.exists() and not args.force:
+            report(f"skip (output exists): {destination}")
+            return make_result(source, destination, "skipped-existing")
+        try:
+            free = shutil.disk_usage(nearest_existing_directory(destination.parent)).free
+        except OSError as error:
+            raise ProcessingError(f"cannot check free space for {destination}: {error}") from error
+        if free < job.estimate:
+            raise ProcessingError(
+                f"destination space changed before starting {source}: "
+                f"need at least {job.estimate} bytes, have {free}"
+            )
+
+        probe = parse_probe(source)
+        tracks = audio_tracks(probe)
+        if not tracks:
+            if args.skip_no_audio:
+                report(f"skip (no audio tracks): {source}")
+                return make_result(source, destination, "skipped-no-audio", tracks=[])
+            report(f"warning: {source.name} has no audio tracks; copying unchanged")
+            if use_tmpfs:
+                staged_path = scratch.path_for(destination)
+                copy_to_part(source, staged_path, source, preserve_mode=False)
+            part_path = hidden_part_path(destination)
+            copy_to_part(staged_path or source, part_path, source)
+            if not commit_part(part_path, destination, force=args.force):
+                report(f"skip (output exists): {destination}")
+                return make_result(source, destination, "skipped-existing", tracks=[])
+            report(f"copied unchanged: {destination}")
+            return make_result(source, destination, "copied-no-audio", tracks=[])
+
+        layout_error = audio_stream_layout_error(tracks)
+        if layout_error:
+            raise ProcessingError(f"{source}: {layout_error}")
+        configured_format = MUXERS.get(destination.suffix.lower())
+        family = configured_format[1] if configured_format is not None else None
+        decisions = make_decisions(source, tracks, args, family)
+        normalized_decisions = [decision for decision in decisions if decision["normalize"]]
+        if not normalized_decisions:
+            report(f"no measurable audio tracks: copying streams unchanged from {source.name}")
+            part_path = hidden_part_path(destination)
+            if use_tmpfs:
+                staged_path = scratch.path_for(destination)
+            else:
+                staged_path = part_path
+        else:
+            muxer, family = choose_target_format(destination)
+            validate_copy_compatibility(probe, family, source)
+            if use_tmpfs:
+                staged_path = scratch.path_for(destination)
+                part_path = hidden_part_path(destination)
+            else:
+                part_path = hidden_part_path(destination)
+                staged_path = part_path
+
+        if normalized_decisions:
+            command = build_apply_command(
+                source, staged_path, tracks, decisions, muxer
+            )
+            return_code, _stdout, stderr = run_command(
+                command, context=f"ffmpeg normalization for {source}"
+            )
+            if return_code != 0:
+                raise ProcessingError(f"ffmpeg normalization failed for {source}", stderr_tail(stderr))
+            applied_objects = extract_loudnorm_objects(stderr)
+            if len(applied_objects) != len(normalized_decisions):
+                raise ProcessingError(
+                    f"ffmpeg returned {len(applied_objects)} loudnorm results for "
+                    f"{len(normalized_decisions)} normalized tracks in {source}",
+                    stderr_tail(stderr),
+                )
+            remaining_objects = list(enumerate(applied_objects))
+            matched_objects: list[dict[str, str]] = []
+            for decision in normalized_decisions:
+                measured = decision["measurement"]
+                best_position = 0
+                best_score = math.inf
+                for position, (_object_index, applied) in enumerate(remaining_objects):
+                    score = 0.0
+                    for key, weight in (
+                        ("input_i", 2.0), ("input_tp", 2.0),
+                        ("input_lra", 1.0), ("input_thresh", 0.5),
+                    ):
+                        expected = measured.number(key)
                         try:
-                            if future.result() != 0:
-                                status = 1
-                        except Exception as error:
-                            report(f"vidnorm: {error}", error=True)
-                            status = 1
+                            actual = float(applied[key])
+                        except (KeyError, ValueError):
+                            score = math.inf
+                            break
+                        if expected is None or not math.isfinite(actual):
+                            score = math.inf
+                            break
+                        score += abs(expected - actual) * weight
+                    if score < best_score:
+                        best_position = position
+                        best_score = score
+                _object_index, applied = remaining_objects.pop(best_position)
+                matched_objects.append(applied)
+            applied_objects = matched_objects
+            applied_by_audio_index: dict[int, dict[str, str]] = {}
+            for decision, applied in zip(normalized_decisions, applied_objects):
+                decision["applied"] = applied
+            applied_iterator = iter(applied_objects)
+            for track, decision in zip(tracks, decisions):
+                if decision["normalize"]:
+                    applied_by_audio_index[track.audio_index] = next(applied_iterator)
+            if staged_path != part_path:
+                copy_to_part(staged_path, part_path, source)
+            else:
+                try:
+                    os.chmod(part_path, stat.S_IMODE(source.stat().st_mode) & 0o777)
+                except OSError:
+                    pass
+        else:
+            if staged_path != part_path:
+                copy_to_part(source, staged_path, source, preserve_mode=False)
+                copy_to_part(staged_path, part_path, source)
+            else:
+                copy_to_part(source, part_path, source)
+            applied_by_audio_index = {}
 
-    return status
+        fsync_file(part_path)
+        verified: list[dict[str, str] | None] = [None] * len(tracks)
+        if args.verify and normalized_decisions:
+            verified = verify_output(part_path, destination, tracks, decisions, args)
+        if not commit_part(part_path, destination, force=args.force):
+            report(f"skip (output exists): {destination}")
+            return make_result(source, destination, "skipped-existing", tracks=[])
+
+        per_track = [
+            track_report(
+                track,
+                decision,
+                applied_by_audio_index.get(track.audio_index),
+                verified[track.audio_index],
+            )
+            for track, decision in zip(tracks, decisions)
+        ]
+        print_track_summary(source, tracks, per_track)
+        report(f"completed: {destination}")
+        return make_result(source, destination, "completed", tracks=per_track)
+    except ProcessingError as error:
+        detail = f"vidnorm: FAILED: {source}: {error}"
+        if error.stderr_tail:
+            detail += f"\n{error.stderr_tail}"
+        report(detail, error=True)
+        return make_result(source, destination, "failed", error=str(error), ffmpeg_error_tail=error.stderr_tail)
+    except OSError as error:
+        report(f"vidnorm: FAILED: {source}: {error}", error=True)
+        return make_result(source, destination, "failed", error=str(error), ffmpeg_error_tail="")
+    finally:
+        for temporary_path in {staged_path, part_path} - {None}:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            unregister_cleanup_path(temporary_path)
+        if lock_path is not None:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            unregister_cleanup_path(lock_path)
+        if reserved:
+            scratch.release(job.estimate)
+
+
+def dry_run_plan(
+    jobs: list[Job],
+    args: argparse.Namespace,
+    scratch_directory: Path | None,
+    scratch_budget: int,
+    global_limit: int,
+    per_device: dict[tuple[str, ...], int],
+) -> list[dict[str, Any]]:
+    report(f"effective concurrency: {global_limit} job(s)")
+    for key, limit in per_device.items():
+        report(f"device concurrency: {'/'.join(key)} -> {limit} job(s)")
+    report(f"tmpfs scratch: {scratch_directory or 'unavailable'}; reservation budget: {scratch_budget} bytes")
+    by_device: dict[tuple[str, ...], list[Job]] = {}
+    for job in jobs:
+        if job.destination.exists() and not args.force:
+            report(f"plan: skip existing output {job.destination}")
+            continue
+        by_device.setdefault(job.destination_device, []).append(job)
+    for group in by_device.values():
+        job = group[0]
+        report(
+            f"space check: {job.destination_probe_path}: free={job.free_bytes} bytes, "
+            f"required={job.space_required} bytes, result={'FAIL' if job.space_error else 'OK'}"
+        )
+    reserved = 0
+    plans = []
+    for job in jobs:
+        if job.destination.exists() and not args.force:
+            plans.append(make_result(job.source, job.destination, "skipped-existing"))
+            continue
+        if job.space_error:
+            report(f"plan: FAIL {job.source}: {job.space_error}", error=True)
+            plans.append(make_result(job.source, job.destination, "failed", error=job.space_error))
+            continue
+        rotational = job.destination_rotational is not False
+        if rotational and scratch_directory is not None and job.estimate <= scratch_budget - reserved:
+            stage = f"tmpfs ({scratch_directory})"
+            reserved += job.estimate
+        else:
+            stage = f"destination part file ({job.destination.parent})"
+        report(
+            f"plan: {job.source} -> {job.destination}; source rotational={job.source_rotational}, "
+            f"destination rotational={job.destination_rotational}; stage={stage}"
+        )
+        plans.append(make_result(job.source, job.destination, "dry-run", staging=stage))
+    return plans
+
+
+def run_jobs(
+    jobs: list[Job],
+    args: argparse.Namespace,
+    scratch: ScratchManager,
+    global_limit: int,
+    per_device: dict[tuple[str, ...], int],
+) -> list[dict[str, Any]]:
+    pending = [job for job in jobs if not job.space_error]
+    reports_by_job: dict[Path, dict[str, Any]] = {
+        job.source: make_result(job.source, job.destination, "failed", error=job.space_error)
+        for job in jobs if job.space_error
+    }
+    for job in jobs:
+        if job.space_error:
+            report(f"vidnorm: FAILED: {job.source}: {job.space_error}", error=True)
+
+    active: dict[concurrent.futures.Future[dict[str, Any]], tuple[Job, bool]] = {}
+    active_devices: dict[tuple[str, ...], int] = {}
+    worker_count = min(global_limit, max(1, len(pending)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+        while pending or active:
+            made_progress = True
+            while pending and len(active) < global_limit and made_progress and not STOP_REQUESTED.is_set():
+                made_progress = False
+                for index, job in enumerate(pending):
+                    if any(active_devices.get(key, 0) >= per_device.get(key, global_limit) for key in job.device_keys):
+                        continue
+                    pending.pop(index)
+                    use_tmpfs = (
+                        job.destination_rotational is not False
+                        and scratch.reserve(job.estimate)
+                    )
+                    future = executor.submit(process_job, job, args, scratch, use_tmpfs)
+                    active[future] = (job, use_tmpfs)
+                    for key in job.device_keys:
+                        active_devices[key] = active_devices.get(key, 0) + 1
+                    made_progress = True
+                    break
+            if active:
+                completed, _ = concurrent.futures.wait(
+                    active, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in completed:
+                    job, _use_tmpfs = active.pop(future)
+                    for key in job.device_keys:
+                        active_devices[key] = max(0, active_devices.get(key, 0) - 1)
+                    try:
+                        reports_by_job[job.source] = future.result()
+                    except Exception as error:
+                        report(f"vidnorm: unexpected worker failure for {job.source}: {error}", error=True)
+                        reports_by_job[job.source] = make_result(
+                            job.source, job.destination, "failed", error=str(error), ffmpeg_error_tail=""
+                        )
+            elif pending:
+                for job in pending:
+                    reports_by_job[job.source] = make_result(
+                        job.source, job.destination, "cancelled", error="interrupted"
+                    )
+                break
+    return [reports_by_job[job.source] for job in jobs]
+
+
+def write_json_report(path: Path, report_data: dict[str, Any]) -> None:
+    parent = path.parent if str(path.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(report_data, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        fsync_directory(parent)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def main() -> int:
+    parser = make_parser()
+    args = parser.parse_args()
+    extensions = validate_args(parser, args)
+    for executable in ("ffmpeg", "ffprobe"):
+        if shutil.which(executable) is None:
+            report(f"normalize-video.py: {executable} not found in PATH", error=True)
+            return 2
+    pairs, discovery_issues = discover_inputs(args.paths, extensions)
+    for issue in discovery_issues:
+        report(f"normalize-video.py: {issue}", error=True)
+    if not pairs:
+        return 1 if discovery_issues else 0
+
+    jobs, job_issues = create_jobs(pairs)
+    discovery_issues.extend(job_issues)
+    for issue in job_issues:
+        report(f"normalize-video.py: {issue}", error=True)
+    if not jobs:
+        return 1 if discovery_issues else 0
+    for job in jobs:
+        if job.destination.exists() and not args.force:
+            report(f"skip (output exists): {job.destination}")
+    skipped_jobs = [
+        job for job in jobs
+        if job.destination.exists() and not args.force
+    ]
+    runnable_jobs = [job for job in jobs if job not in skipped_jobs]
+    prepare_space_checks(runnable_jobs, force=args.force)
+    global_limit, per_device = device_limits(runnable_jobs or jobs, args)
+    scratch_directory, scratch_budget = choose_tmpfs_directory(args.temp_dir)
+    if args.verbose:
+        for key, limit in per_device.items():
+            report(f"device limit: {'/'.join(key)} -> {limit} job(s)")
+
+    if args.dry_run:
+        results = dry_run_plan(
+            jobs, args, scratch_directory, scratch_budget, global_limit, per_device
+        )
+        if args.json_report:
+            report("dry run: JSON report was not written")
+        failed = bool(discovery_issues) or any(item["status"] == "failed" for item in results)
+        return 1 if failed else 0
+
+    if not runnable_jobs:
+        results: list[dict[str, Any]] = [
+            make_result(job.source, job.destination, "skipped-existing") for job in jobs
+        ]
+    else:
+        scratch = ScratchManager(scratch_directory, scratch_budget)
+        results = run_jobs(runnable_jobs, args, scratch, global_limit, per_device)
+        skipped = [
+            make_result(job.source, job.destination, "skipped-existing")
+            for job in skipped_jobs
+        ]
+        results = sorted(results + skipped, key=lambda item: item["input"])
+
+    failed = bool(discovery_issues) or any(item["status"] in ("failed", "cancelled") for item in results)
+    failures = [item for item in results if item["status"] in ("failed", "cancelled")]
+    report(f"finished: {len(results) - len(failures)} succeeded or skipped, {len(failures)} failed")
+    if failures:
+        report("failures:")
+        for item in failures:
+            report(f"  {item['input']}: {item.get('error', 'cancelled')}", error=True)
+    if args.json_report:
+        try:
+            write_json_report(Path(args.json_report), {
+                "target_i": args.target_i,
+                "target_tp": args.target_tp,
+                "target_lra": args.target_lra,
+                "range_threshold": args.range_threshold,
+                "mode": args.mode,
+                "results": results,
+                "discovery_errors": discovery_issues,
+            })
+        except OSError as error:
+            report(f"normalize-video.py: cannot write JSON report: {error}", error=True)
+            failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    signal.signal(signal.SIGINT, stop_children)
+    signal.signal(signal.SIGTERM, stop_children)
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        cleanup_registered_paths()
+        report("normalize-video.py: interrupted", error=True)
+        raise SystemExit(1)
