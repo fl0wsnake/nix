@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# vidnorm - normalize the loudness of every audio track in video files.
+#
+# Usage:
+#   vidnorm <file-or-dir>...
+#
+# For each file argument, a normalized copy is written next to it as
+#   <name>_normalized.<ext>
+# For each directory argument, supported video files are normalized into a
+# sibling <dir>_normalized directory, preserving subdirectories and filenames.
+#
+# Supported input extensions: mkv, mp4, m4v, mov, avi, webm, ts, m2ts, flv,
+# wmv, mpg, mpeg (case-insensitive).
+#
+# ASSUMPTIONS / DESIGN NOTES
+# --------------------------
+# * Loudness target: integrated -16 LUFS, true peak -1.5 dBTP, loudness range
+#   (LRA) <= 11 LU. This is the common streaming/web target: a consistent
+#   "median" perceived level across files/seasons, with peaks safely below
+#   clipping and quiet/loud scene swings compressed into a sane range.
+#   Override with env vars NORM_I, NORM_TP, NORM_LRA if desired.
+# * Two-pass loudnorm per audio track:
+#     1. measure the track with loudnorm's JSON output;
+#     2. apply loudnorm with measured_* values and linear=false (dynamic
+#        mode) so that excessively wide loudness ranges (intermixed quiet and
+#        loud scenes) are actually compressed, not merely shifted up/down.
+#   linear=false is intentional: linear=true only applies one static gain per
+#   track and would leave quiet/loud scene contrast untouched.
+#   Two-pass dynamic mode also avoids single-pass loudnorm's target-offset
+#   inaccuracy and its audio pumping.
+# * Every audio track is measured and normalized independently to the same
+#   target, so different tracks/languages do not share a gain. Tracks that are
+#   silent/unmeasurable (e.g. -inf loudness) are copied untouched.
+# * Video streams are copied bit-for-bit (no re-encode, fast, no quality loss).
+#   Audio is necessarily re-encoded after filtering: AAC in every container
+#   (AAC is universally playable in mkv/mp4/etc.; even tracks that were
+#   originally better codecs are re-encoded to AAC). Bitrate is chosen per
+#   channel count: 96k mono, 192k stereo, 64k/channel for >2 channels
+#   (override with NORM_AUDIO_BITRATE, e.g. 192k, for all tracks).
+#   Subtitles are copied, except in mp4 where they are converted to mov_text
+#   (mp4 cannot hold most subtitle formats). Attachments are copied for mkv.
+#   Chapters and file-level metadata are copied. Data/timecode streams are
+#   dropped (they are not mapped) because re-muxing them across containers is
+#   unreliable. Cover art/video streams are preserved as video.
+# * Input files already ending in "_normalized" are skipped, as are inputs
+#   whose output file already exists (no overwrite / no double normalization).
+# * Directories are searched recursively, following symlinks given on the
+#   command line (-H) but not symlinks inside the tree.
+# * filenames are assumed to contain no newlines; spaces and other odd
+#   characters are handled safely (NUL-delimited find, quoted expansions).
+# * ffmpeg/ffprobe are required in PATH; bash 4+ is assumed.
+# * A track with a single audio stream is the normal case; multi-track files
+#   (e.g. dual-audio anime mkv) are fully supported.
+# * Loudness is measured over the whole track; very short (<~3 s) tracks may
+#   yield unreliable loudnorm measurements and fall back to being copied.
+# * For directory arguments, normalization runs sequentially; failures on one
+#   file are reported and do not stop the rest. A non-zero exit status is
+#   returned if any file failed.
+# * FFmpeg's per-file status is shown while measuring and writing each output.
+# * Output container == input container (same extension); codecs already
+#   compatible with the source container are assumed (video copy), so a file
+#   that somehow plays in its container can be remuxed back into it.
+
+set -uo pipefail
+
+# Loudness targets (env-overridable).
+TARGET_I="${NORM_I:--16}"
+TARGET_TP="${NORM_TP:--1.5}"
+TARGET_LRA="${NORM_LRA:-11}"
+AUDIO_BITRATE="${NORM_AUDIO_BITRATE:-192k}"
+
+die() {
+  printf 'vidnorm: %s\n' "$*" >&2
+  exit 1
+}
+
+command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found in PATH"
+command -v ffprobe >/dev/null 2>&1 || die "ffprobe not found in PATH"
+
+is_supported_input() {
+  local f=${1,,}
+  case "$f" in
+  *.mkv | *.mp4 | *.m4v | *.mov | *.avi | *.webm | *.ts | *.m2ts | *.flv | *.wmv | *.mpg | *.mpeg) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+# Extract a string/number field from loudnorm's JSON output.
+json_field() {
+  local json=$1 key=$2
+  sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" <<<"$json" | tail -n 1
+}
+
+is_number() {
+  [[ $1 =~ ^-?[0-9]+([.][0-9]+)?$ ]]
+}
+
+# Measure one audio stream. Prints a single line with
+#   I TP LRA THRESH OFFSET
+# or nothing if the stream could not be measured / is silent.
+measure_track() {
+  local input=$1 idx=$2 raw i tp lra thresh offset
+  raw=$(ffmpeg -hide_banner -nostdin -stats -i "$input" \
+    -map "0:a:$idx" \
+    -af "loudnorm=I=$TARGET_I:TP=$TARGET_TP:LRA=$TARGET_LRA:print_format=json" \
+    -f null - 2>&1 | tee /dev/stderr) || return 1
+
+  i=$(json_field "$raw" input_i)
+  tp=$(json_field "$raw" input_tp)
+  lra=$(json_field "$raw" input_lra)
+  thresh=$(json_field "$raw" input_thresh)
+  offset=$(json_field "$raw" target_offset)
+
+  is_number "$i" && is_number "$tp" && is_number "$lra" &&
+    is_number "$thresh" && is_number "$offset" || return 1
+  printf '%s %s %s %s %s\n' "$i" "$tp" "$lra" "$thresh" "$offset"
+}
+
+normalize_file() {
+  local input=$1
+  local dir base stem ext output
+  local probe n_tracks i
+  local -a ffargs=()
+  local -a track_sr=() track_ch=()
+
+  dir=$(dirname -- "$input")
+  base=$(basename -- "$input")
+  stem=${base%.*}
+  ext=${base##*.}
+  local ext_lc=${ext,,}
+
+  # Skip files that are already normalized copies.
+  if [[ $stem == *_normalized ]]; then
+    printf 'skip (already normalized): %s\n' "$input"
+    return 0
+  fi
+
+  output=${2:-"$dir/${stem}_normalized.$ext"}
+  if [[ -e $output ]]; then
+    printf 'skip (output exists): %s\n' "$output"
+    return 0
+  fi
+  if ! mkdir -p -- "$(dirname -- "$output")"; then
+    printf 'vidnorm: cannot create output directory for %s\n' "$output" >&2
+    return 1
+  fi
+
+  # Count audio streams; if none, just copy/remux? Still produce normalized
+  # copy with untouched streams (video copy, no audio filters).
+  probe=$(ffprobe -v error -select_streams a -show_entries stream=sample_rate,channels -of csv=p=0 -- "$input" 2>/dev/null) || {
+    printf 'vidnorm: cannot probe %s\n' "$input" >&2
+    return 1
+  }
+  n_tracks=0
+  while IFS=, read -r sr ch; do
+    [[ -n $sr ]] || continue
+    # ffprobe csv order follows stream order: sample_rate,channels
+    track_sr+=("$sr")
+    track_ch+=("${ch:-2}")
+    n_tracks=$((n_tracks + 1))
+  done <<<"$probe"
+
+  ffargs=(-hide_banner -nostdin -stats -y -i "$input"
+    -map 0:v? -map 0:a? -map 0:s?
+    -map_metadata 0 -map_chapters 0
+    -c:v copy)
+
+  case "$ext_lc" in
+  mkv) ffargs+=(-map 0:t? -c:s copy -c:t copy) ;;
+  mp4 | m4v | mov) ffargs+=(-c:s mov_text) ;;
+  *) ffargs+=(-c:s copy) ;;
+  esac
+
+  # Measure and build per-stream filters/codec options.
+  for ((i = 0; i < n_tracks; i++)); do
+    local meas
+    if meas=$(measure_track "$input" "$i") && [[ -n $meas ]]; then
+      local mi mtp mlra mthresh moffset
+      read -r mi mtp mlra mthresh moffset <<<"$meas"
+      # Bitrate heuristic: 96k mono, 192k stereo, 64k per channel otherwise.
+      local bitrate=$AUDIO_BITRATE
+      if [[ -z ${NORM_AUDIO_BITRATE:-} ]]; then
+        case "${track_ch[$i]:-2}" in
+        1) bitrate=96k ;;
+        2) bitrate=192k ;;
+        *) bitrate=$((64 * ${track_ch[$i]:-2}))k ;;
+        esac
+      fi
+      printf 'normalize: %s [a:%d] I=%s TP=%s LRA=%s -> I=%s TP=%s LRA=%s\n' \
+        "$base" "$i" "$mi" "$mtp" "$mlra" "$TARGET_I" "$TARGET_TP" "$TARGET_LRA"
+      # Keep source sample rate/channel layout; loudnorm internally upsamples
+      # to 192 kHz, so -ar restores the original rate to avoid 96 kHz output.
+      ffargs+=(
+        -filter:a:"$i" "loudnorm=I=$TARGET_I:TP=$TARGET_TP:LRA=$TARGET_LRA:measured_I=$mi:measured_TP=$mtp:measured_LRA=$mlra:measured_thresh=$mthresh:offset=$moffset:linear=false"
+        -c:a:"$i" aac -b:a:"$i" "$bitrate"
+      )
+      if [[ ${track_sr[$i]:-} =~ ^[0-9]+$ ]]; then
+        ffargs+=(-ar:a:"$i" "${track_sr[$i]}")
+      fi
+    else
+      printf 'normalize: %s [a:%d] unmeasurable/silent, copying stream\n' "$base" "$i"
+      ffargs+=(-c:a:"$i" copy)
+    fi
+  done
+
+  printf 'writing: %s\n' "$output"
+  if ! ffmpeg "${ffargs[@]}" -- "$output"; then
+    printf 'vidnorm: FAILED: %s\n' "$input" >&2
+    rm -f -- "$output"
+    return 1
+  fi
+  return 0
+}
+
+args=("$@")
+if ((${#args[@]} == 0)) && [[ ! -t 0 ]]; then
+  while IFS= read -r line; do args+=("$line"); done
+fi
+if ((${#args[@]} == 0)); then
+  die "usage: vidnorm <file-or-dir>..."
+fi
+
+status=0
+input_files=()
+explicit_output_paths=()
+for path in "${args[@]}"; do
+  if [[ -d $path ]]; then
+    directory_argument=$path
+    while [[ $directory_argument != / && $directory_argument == */ ]]; do
+      directory_argument=${directory_argument%/}
+    done
+    [[ -n $directory_argument ]] || directory_argument=/
+    case "$directory_argument" in
+    .) output_root=./_normalized ;;
+    /) output_root=/_normalized ;;
+    *) output_root="${directory_argument}_normalized" ;;
+    esac
+    printf 'scanning: %s\n' "$path"
+    while IFS= read -r -d '' input_file; do
+      is_supported_input "$input_file" || continue
+      [[ -f $input_file ]] || continue
+      [[ $input_file == "$output_root"/* ]] && continue
+      case "$directory_argument" in
+      .) relative_path=${input_file#./} ;;
+      /) relative_path=${input_file#/} ;;
+      *) relative_path=${input_file#"$directory_argument"/} ;;
+      esac
+      input_files+=("$input_file")
+      explicit_output_paths+=("$output_root/$relative_path")
+    done < <(find -H -- "$directory_argument" -type f -print0)
+  elif [[ -f $path ]]; then
+    if ! is_supported_input "$path"; then
+      printf 'skip (unsupported format): %s\n' "$path" >&2
+      continue
+    fi
+    input_files+=("$path")
+    explicit_output_paths+=("")
+  else
+    printf 'vidnorm: no such file or directory: %s\n' "$path" >&2
+    status=1
+  fi
+done
+
+for ((input_file_index = 0; input_file_index < ${#input_files[@]}; input_file_index++)); do
+  normalize_file "${input_files[$input_file_index]}" "${explicit_output_paths[$input_file_index]}" || status=1
+done
+
+exit "$status"
