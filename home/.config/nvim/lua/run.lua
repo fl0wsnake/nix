@@ -1,5 +1,5 @@
 function Run()
-  if (vim.o.filetype == "") then
+  if (vim.o.filetype == "" or vim.o.filetype == "sh") then
     vim.o.filetype = 'sh'
     io.popen("sudo chmod +x " .. vim.fn.expand('%'))
     if vim.fn.getline(1) ~= '#!/usr/bin/env bash' then

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+shopt -s nullglob
+set -euo pipefail
+
+[[ -n "${CODEX_HOME:-}" ]] || {
+  echo "CODEX_HOME must be set before running codex-profile" >&2
+  exit 2
+}
+
+CODEX_HOME_SHARED="$HOME/.codex"
+mkdir -p "$CODEX_HOME"
+chmod 700 "$CODEX_HOME"
+for file_shared in "$CODEX_HOME_SHARED"/*; do
+  [[ "${file_shared##*/}" == auth.json ]] && continue
+  file_link="$CODEX_HOME/${file_shared##*/}"
+  [[ "$file_link" -ef "$file_shared" ]] || ln -sfn "$file_shared" "$file_link"
+done
+
+exec codex "$@"

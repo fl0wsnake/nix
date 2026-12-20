@@ -57,7 +57,7 @@ alias crawl='wget -r -l inf -k -p -N -e robots=off --user-agent="Mozilla/5.0 (Wi
 alias cx1='export CODEX_HOME="$HOME/.codex-profile/cx1"; codex-profile'
 alias cx2='export CODEX_HOME="$HOME/.codex-profile/cx2"; codex-profile'
 alias cx3='export CODEX_HOME="$HOME/.codex-profile/cx3"; codex-profile'
-alias cx="codex"
+alias cx="codex-profile"
 alias cxr="codex-resume-any"
 alias d=dict
 alias dd='nix why-depends /run/current-system nixpkgs#'
@@ -147,9 +147,8 @@ alias ocm='opencode mini'
 alias ocr='opencode-mini-resume'
 alias p=wl-paste
 alias pg='pgrep -fal'
-alias pi='pi -nbt'
+alias pin='pi -nbt'
 alias pir='pi -r'
-alias pit='pi' # pi with tools
 alias pk='pkill -fc'
 alias pkill='pkill -c'
 alias rsync-mtp='rsync -aP --no-perms --no-owner --no-group'

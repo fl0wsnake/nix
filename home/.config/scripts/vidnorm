@@ -12,11 +12,13 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ DEFAULT_EXTENSIONS = (".mkv", ".mp4")
 SUPPORTED_LAYOUTS = {
     "mono", "stereo", "5.1", "5.1(side)", "7.1", "7.1(wide)", "7.1(wide-side)",
 }
+EBUR128_FALLBACK_LAYOUTS = {"7.1", "7.1(wide)", "7.1(wide-side)"}
 JUNK_NAMES = {
     ".ds_store", "thumbs.db", "desktop.ini", "ehthumbs.db", "icon\r",
     "__macosx",
@@ -107,6 +110,123 @@ class Measurement:
         except (KeyError, TypeError, ValueError):
             return None
         return value if math.isfinite(value) else None
+
+
+@dataclass
+class PreparedJob:
+    job: Job
+    probe: dict[str, Any]
+    tracks: list[AudioTrack]
+    decisions: list[dict[str, Any]]
+    muxer: str | None
+    lock_path: Path | None
+
+
+class MeasurementCache:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = self.connect()
+        try:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS measurements (
+                    realpath TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    stream_index INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    sample_rate INTEGER NOT NULL,
+                    profiles TEXT NOT NULL,
+                    PRIMARY KEY (realpath, size, mtime_ns, stream_index, codec, sample_rate)
+                )"""
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30)
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA synchronous = FULL")
+        return connection
+
+    def clear(self) -> None:
+        with self.lock:
+            connection = self.connect()
+            try:
+                connection.execute("DELETE FROM measurements")
+                connection.commit()
+            finally:
+                connection.close()
+
+    def key(self, source: Path, track: AudioTrack) -> tuple[Any, ...]:
+        resolved = source.resolve(strict=True)
+        source_stat = resolved.stat()
+        return (
+            str(resolved), source_stat.st_size, source_stat.st_mtime_ns,
+            track.stream_index, track.codec_name, track.sample_rate or 0,
+        )
+
+    def get(self, key: tuple[Any, ...], *, dual_mono: bool) -> dict[str, Measurement]:
+        with self.lock:
+            connection = self.connect()
+            try:
+                row = connection.execute(
+                    "SELECT profiles FROM measurements WHERE realpath=? AND size=? AND mtime_ns=? "
+                    "AND stream_index=? AND codec=? AND sample_rate=?",
+                    key,
+                ).fetchone()
+            finally:
+                connection.close()
+        if row is None:
+            return {}
+        try:
+            profile = json.loads(row[0]).get("dual_mono" if dual_mono else "normal", {})
+            return {
+                name: Measurement(values)
+                for name, values in profile.items()
+                if isinstance(values, dict)
+            }
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            return {}
+
+    def put(
+        self,
+        key: tuple[Any, ...],
+        *,
+        dual_mono: bool,
+        method: str,
+        measurement: Measurement,
+    ) -> None:
+        profile_name = "dual_mono" if dual_mono else "normal"
+        with self.lock:
+            connection = self.connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT profiles FROM measurements WHERE realpath=? AND size=? AND mtime_ns=? "
+                    "AND stream_index=? AND codec=? AND sample_rate=?",
+                    key,
+                ).fetchone()
+                try:
+                    profiles = json.loads(row[0]) if row is not None else {}
+                except (json.JSONDecodeError, TypeError):
+                    profiles = {}
+                profile = profiles.setdefault(profile_name, {})
+                profile[method] = measurement.values
+                connection.execute(
+                    "INSERT INTO measurements VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(realpath, size, mtime_ns, stream_index, codec, sample_rate) "
+                    "DO UPDATE SET profiles=excluded.profiles",
+                    (*key, json.dumps(profiles, ensure_ascii=False, separators=(",", ":"))),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
 
 
 @dataclass
@@ -584,7 +704,48 @@ def loudnorm_filter(
     return "loudnorm=" + ":".join(options)
 
 
-def measure_track(
+def parse_ebur128_summary(stderr: str) -> Measurement:
+    number = r"(-?(?:\d+(?:\.\d*)?|\.\d+|inf))"
+    integrated = re.search(rf"^\s*I:\s+{number}\s+LUFS\s*$", stderr, re.MULTILINE | re.IGNORECASE)
+    loudness_range = re.search(rf"^\s*LRA:\s+{number}\s+LU\s*$", stderr, re.MULTILINE | re.IGNORECASE)
+    true_peak = re.search(rf"^\s*Peak:\s+{number}\s+dBFS\s*$", stderr, re.MULTILINE | re.IGNORECASE)
+    values: dict[str, str] = {}
+    for match, key in (
+        (integrated, "input_i"),
+        (loudness_range, "input_lra"),
+        (true_peak, "input_tp"),
+    ):
+        if match:
+            values[key] = match.group(1)
+    return Measurement(values)
+
+
+def measurement_is_silent(measurement: Measurement) -> bool:
+    true_peak = measurement.values.get("input_tp", "").lower()
+    return true_peak in {"-inf", "-infinity"}
+
+
+def measure_ebur128_track(
+    source: Path, track: AudioTrack, *, dual_mono: bool,
+) -> Measurement:
+    filter_spec = "ebur128=peak=true:framelog=quiet"
+    if dual_mono and track.channels == 1:
+        filter_spec += ":dualmono=true"
+    command = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+        "-i", str(source), "-map", f"0:a:{track.audio_index}", "-vn", "-sn", "-dn",
+        "-af", filter_spec, "-f", "null", "-",
+    ]
+    return_code, _stdout, stderr = run_command(command, context=f"ffmpeg measurement for {source}")
+    if return_code != 0:
+        raise ProcessingError(
+            f"audio measurement failed for {source} [a:{track.audio_index}]",
+            stderr_tail(stderr),
+        )
+    return parse_ebur128_summary(stderr)
+
+
+def measure_loudnorm_track(
     source: Path, track: AudioTrack, *, target_i: str, target_tp: str,
     target_lra: str, dual_mono: bool,
 ) -> Measurement:
@@ -596,7 +757,7 @@ def measure_track(
         dual_mono=dual_mono and track.channels == 1,
     )
     command = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
+        "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
         "-i", str(source), "-map", f"0:a:{track.audio_index}", "-vn", "-sn", "-dn",
         "-af", filter_spec, "-f", "null", "-",
     ]
@@ -615,8 +776,15 @@ def measure_track(
 def measurement_is_usable(measurement: Measurement, track: AudioTrack) -> bool:
     if track.duration is not None and track.duration < 1.0:
         return False
-    required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+    required = ("input_i", "input_tp", "input_lra")
     return all(measurement.number(key) is not None for key in required)
+
+
+def loudnorm_measurement_is_usable(measurement: Measurement, track: AudioTrack) -> bool:
+    return measurement_is_usable(measurement, track) and all(
+        measurement.number(key) is not None
+        for key in ("input_thresh", "target_offset")
+    )
 
 
 def mode_for_track(args: argparse.Namespace, measurement: Measurement) -> str:
@@ -628,6 +796,43 @@ def mode_for_track(args: argparse.Namespace, measurement: Measurement) -> str:
     if range_value is None or range_value > float(args.range_threshold):
         return "dynamic"
     return "linear"
+
+
+def cached_or_measure_track(
+    source: Path,
+    track: AudioTrack,
+    cache: MeasurementCache,
+    *,
+    target_i: str,
+    target_tp: str,
+    target_lra: str,
+    dual_mono: bool,
+    method: str,
+) -> tuple[Measurement, bool]:
+    key = cache.key(source, track)
+    cached = cache.get(key, dual_mono=dual_mono).get(method)
+    if cached is not None:
+        return cached, True
+    if method == "ebur128":
+        measurement = measure_ebur128_track(source, track, dual_mono=dual_mono)
+    else:
+        measurement = measure_loudnorm_track(
+            source,
+            track,
+            target_i=target_i,
+            target_tp=target_tp,
+            target_lra=target_lra,
+            dual_mono=dual_mono,
+        )
+    if cache.key(source, track) != key:
+        raise ProcessingError(f"source changed during measurement: {source}")
+    cache.put(
+        key,
+        dual_mono=dual_mono,
+        method=method,
+        measurement=measurement,
+    )
+    return measurement, False
 
 
 def encoder_for_track(track: AudioTrack, family: str, codec_override: str | None) -> str:
@@ -816,6 +1021,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-tp", type=target_number, help="true peak target in dBTP; default is -2.0 lossy and -1.5 lossless")
     parser.add_argument("--target-lra", default="11", type=target_number, help="dynamic loudness range target in LU (default: 11)")
     parser.add_argument("--range-threshold", default="20", type=target_number, help="use dynamic mode above this measured range (default: 20 LU)")
+    parser.add_argument("--tp-margin", default="1", type=target_number, help="auto-select dynamic mode when predicted true peak exceeds the limit by this many dB (default: 1 dB)")
     parser.add_argument("--mode", choices=("auto", "linear", "dynamic"), default="auto")
     parser.add_argument("--codec", help="audio encoder override; use opus as shorthand for libopus")
     parser.add_argument("--bitrate", type=bitrate_value, help="audio bitrate override for lossy encoders, such as 192k")
@@ -823,6 +1029,8 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temp-dir", help="tmpfs directory for staging on rotational or unknown storage")
     parser.add_argument("--extensions", action="append", help="video extensions, comma-separated; repeatable (default: mkv,mp4)")
     parser.add_argument("--force", action="store_true", help="replace existing normalized outputs")
+    parser.add_argument("--remeasure", action="store_true", help="clear cached measurements before processing")
+    parser.add_argument("--measure-only", action="store_true", help="measure tracks and prime the cache without writing outputs")
     parser.add_argument("--dry-run", action="store_true", help="show discovery, staging and space plans without writing")
     parser.add_argument("--verify", action="store_true", help="re-measure normalized tracks before commit")
     parser.add_argument("--dual-mono", action="store_true", help="treat mono audio as dual mono during loudness measurement")
@@ -847,6 +1055,8 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--target-lra must be between 1 and 50 LU")
     if not 0 <= args.range_threshold <= 50:
         parser.error("--range-threshold must be between 0 and 50 LU")
+    if not 0 <= args.tp_margin <= 9:
+        parser.error("--tp-margin must be between 0 and 9 dB")
     if args.codec is not None and not re.fullmatch(r"[A-Za-z0-9_]+", args.codec):
         parser.error("--codec must be an FFmpeg encoder name")
     if args.codec == "copy":
@@ -1099,9 +1309,9 @@ def make_decisions(
     tracks: list[AudioTrack],
     args: argparse.Namespace,
     container_family: str | None,
+    cache: MeasurementCache,
 ) -> list[dict[str, Any]]:
-    decisions: list[dict[str, Any]] = []
-    for track in tracks:
+    def decision_for_track(track: AudioTrack) -> dict[str, Any]:
         if args.codec:
             measurement_codec = "libopus" if args.codec == "opus" else args.codec
         else:
@@ -1114,36 +1324,14 @@ def make_decisions(
             report(
                 f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
             )
-            decisions.append({
+            return {
                 "normalize": False,
                 "codec": track.codec_name,
                 "target_tp": target_tp,
                 "measurement": Measurement({}),
                 "mode": "copy",
                 "bitrate": None,
-            })
-            continue
-        measurement = measure_track(
-            source,
-            track,
-            target_i=str(args.target_i),
-            target_tp=target_tp,
-            target_lra=str(args.target_lra),
-            dual_mono=args.dual_mono,
-        )
-        if not measurement_is_usable(measurement, track):
-            report(
-                f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
-            )
-            decisions.append({
-                "normalize": False,
-                "codec": track.codec_name,
-                "target_tp": target_tp,
-                "measurement": measurement,
-                "mode": "copy",
-                "bitrate": None,
-            })
-            continue
+            }
         if container_family is None:
             raise ProcessingError(f"no output muxer is configured for {source.suffix or 'this extension'}")
         codec = encoder_for_track(track, container_family, args.codec)
@@ -1153,21 +1341,128 @@ def make_decisions(
             )
         validate_track_encoder_compatibility(track, codec)
         target_tp = target_tp_for(codec, str(args.target_tp) if args.target_tp is not None else None)
-        mode = mode_for_track(args, measurement)
         dual_mono = args.dual_mono and track.channels == 1
-        filter_lra = str(args.target_lra)
-        if mode == "linear":
-            measured_lra = measurement.number("input_lra") or 0.0
-            filter_lra = str(min(50.0, max(float(args.target_lra), measured_lra)))
-        filter_spec = loudnorm_filter(
-            target_i=str(args.target_i),
-            target_tp=target_tp,
-            target_lra=filter_lra,
-            mode=mode,
-            dual_mono=dual_mono,
-            measured=measurement,
-        )
+        target_i = str(args.target_i)
+        target_lra = str(args.target_lra)
+        loudnorm_method = f"loudnorm:{target_i}:{target_tp}:{target_lra}"
+        cache_hits: list[bool] = []
+
+        def get_measurement(method: str) -> Measurement:
+            measurement, cache_hit = cached_or_measure_track(
+                source,
+                track,
+                cache,
+                target_i=target_i,
+                target_tp=target_tp,
+                target_lra=target_lra,
+                dual_mono=dual_mono,
+                method=method,
+            )
+            cache_hits.append(cache_hit)
+            return measurement
+
+        if args.mode == "dynamic":
+            measurement = get_measurement(loudnorm_method)
+            mode = "dynamic"
+            if not loudnorm_measurement_is_usable(measurement, track):
+                report(
+                    f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+                )
+                return {
+                    "normalize": False,
+                    "codec": track.codec_name,
+                    "target_tp": target_tp,
+                    "measurement": measurement,
+                    "mode": "copy",
+                    "bitrate": None,
+                }
+        else:
+            if track.channel_layout in EBUR128_FALLBACK_LAYOUTS:
+                report(
+                    f"note: {source.name} [a:{track.audio_index}] {track.channel_layout} uses loudnorm measurement fallback"
+                )
+                measurement = get_measurement(loudnorm_method)
+            else:
+                measurement = get_measurement("ebur128")
+            if not measurement_is_usable(measurement, track):
+                if measurement_is_silent(measurement):
+                    report(
+                        f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+                    )
+                    return {
+                        "normalize": False,
+                        "codec": track.codec_name,
+                        "target_tp": target_tp,
+                        "measurement": measurement,
+                        "mode": "copy",
+                        "bitrate": None,
+                    }
+                report(
+                    f"warning: {source.name} [a:{track.audio_index}] ebur128 measurement unavailable; falling back to loudnorm"
+                )
+                measurement = get_measurement(loudnorm_method)
+            if not measurement_is_usable(measurement, track):
+                report(
+                    f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+                )
+                return {
+                    "normalize": False,
+                    "codec": track.codec_name,
+                    "target_tp": target_tp,
+                    "measurement": measurement,
+                    "mode": "copy",
+                    "bitrate": None,
+                }
+            measured_i = measurement.number("input_i")
+            measured_tp = measurement.number("input_tp")
+            measured_lra = measurement.number("input_lra")
+            gain = float(args.target_i) - float(measured_i)
+            predicted_tp = float(measured_tp) + gain
+            tp_candidate = predicted_tp > float(target_tp) + float(args.tp_margin)
+            range_candidate = measured_lra is None or measured_lra > float(args.range_threshold)
+            mode = "dynamic" if args.mode == "auto" and (tp_candidate or range_candidate) else "linear"
+            if mode == "dynamic" and not loudnorm_measurement_is_usable(measurement, track):
+                measurement = get_measurement(loudnorm_method)
+                if not loudnorm_measurement_is_usable(measurement, track):
+                    report(
+                        f"warning: {source.name} [a:{track.audio_index}] is silent, too short, or unmeasurable; copying unchanged"
+                    )
+                    return {
+                        "normalize": False,
+                        "codec": track.codec_name,
+                        "target_tp": target_tp,
+                        "measurement": measurement,
+                        "mode": "copy",
+                        "bitrate": None,
+                    }
+            if predicted_tp > float(target_tp):
+                report(
+                    f"note: {source.name} [a:{track.audio_index}] predicted TP {predicted_tp:.2f} dBTP "
+                    f"exceeds {target_tp} dBTP; limiter {'will engage' if mode == 'linear' else 'candidate selects dynamic mode'}"
+                )
         bitrate = args.bitrate or default_bitrate(track, codec)
+        predicted_tp = measurement.number("input_tp")
+        measured_i = measurement.number("input_i")
+        gain = float(args.target_i) - float(measured_i) if measured_i is not None else 0.0
+        limiter_expected = (
+            mode == "linear" and predicted_tp is not None
+            and predicted_tp + gain > float(target_tp)
+        )
+        if mode == "linear":
+            limiter_limit = 10 ** ((float(target_tp) - 0.25) / 20)
+            filter_spec = (
+                f"volume={filter_number(str(gain))}dB:precision=double,"
+                f"alimiter=limit={limiter_limit:.9f}:level=false:latency=true"
+            )
+        else:
+            filter_spec = loudnorm_filter(
+                target_i=target_i,
+                target_tp=target_tp,
+                target_lra=target_lra,
+                mode="dynamic",
+                dual_mono=dual_mono,
+                measured=measurement,
+            )
         decision = {
             "normalize": True,
             "codec": codec,
@@ -1176,16 +1471,25 @@ def make_decisions(
             "mode": mode,
             "filter": filter_spec,
             "bitrate": bitrate,
+            "limiter_expected": limiter_expected,
+            "cache_hit": bool(cache_hits) and all(cache_hits),
+            "predicted_tp": (predicted_tp + gain) if predicted_tp is not None else None,
         }
-        decisions.append(decision)
         report(
             f"measure: {source.name} [a:{track.audio_index}] "
             f"I={measurement.values.get('input_i', 'n/a')} LUFS "
             f"LRA={measurement.values.get('input_lra', 'n/a')} LU "
             f"TP={measurement.values.get('input_tp', 'n/a')} dBTP; "
             f"planned={mode}, codec={codec}, bitrate={bitrate if not is_lossless_encoder(codec) else 'lossless'}"
+            f"{', cache hit' if decision['cache_hit'] else ''}"
         )
-    return decisions
+        return decision
+
+    if not tracks:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tracks)) as executor:
+        futures = [executor.submit(decision_for_track, track) for track in tracks]
+        return [future.result() for future in futures]
 
 
 def verify_output(
@@ -1198,14 +1502,19 @@ def verify_output(
     after: list[dict[str, Any] | None] = []
     for track, decision in zip(tracks, decisions):
         try:
-            measurement = measure_track(
-                staged_output,
-                track,
-                target_i=str(args.target_i),
-                target_tp=decision["target_tp"],
-                target_lra=str(args.target_lra),
-                dual_mono=args.dual_mono,
-            )
+            if track.channel_layout in EBUR128_FALLBACK_LAYOUTS:
+                measurement = measure_loudnorm_track(
+                    staged_output,
+                    track,
+                    target_i=str(args.target_i),
+                    target_tp=decision["target_tp"],
+                    target_lra=str(args.target_lra),
+                    dual_mono=args.dual_mono,
+                )
+            else:
+                measurement = measure_ebur128_track(
+                    staged_output, track, dual_mono=args.dual_mono
+                )
         except ProcessingError as error:
             report(f"warning: verification measurement unavailable for {destination.name} [a:{track.audio_index}]: {error}")
             after.append(None)
@@ -1288,37 +1597,38 @@ def print_track_summary(source: Path, tracks: list[AudioTrack], reports: list[di
 def process_job(
     job: Job,
     args: argparse.Namespace,
-    scratch: ScratchManager,
-    use_tmpfs: bool,
-) -> dict[str, Any]:
+    cache: MeasurementCache,
+    *,
+    measure_only: bool = False,
+) -> PreparedJob | dict[str, Any]:
     source = job.source
     destination = job.destination
     lock_path: Path | None = None
-    staged_path: Path | None = None
-    part_path: Path | None = None
-    reserved = use_tmpfs
+    lock_transferred = False
     try:
         if STOP_REQUESTED.is_set():
             return make_result(source, destination, "cancelled")
         if job.space_error:
             raise ProcessingError(job.space_error)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = acquire_output_lock(destination)
-        if lock_path is None:
-            report(f"skip (another vidnorm run holds the output lock): {destination}")
-            return make_result(source, destination, "skipped-locked")
-        if destination.exists() and not args.force:
+        if not measure_only:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = acquire_output_lock(destination)
+            if lock_path is None:
+                report(f"skip (another vidnorm run holds the output lock): {destination}")
+                return make_result(source, destination, "skipped-locked")
+        if not measure_only and destination.exists() and not args.force:
             report(f"skip (output exists): {destination}")
             return make_result(source, destination, "skipped-existing")
-        try:
-            free = shutil.disk_usage(nearest_existing_directory(destination.parent)).free
-        except OSError as error:
-            raise ProcessingError(f"cannot check free space for {destination}: {error}") from error
-        if free < job.estimate:
-            raise ProcessingError(
-                f"destination space changed before starting {source}: "
-                f"need at least {job.estimate} bytes, have {free}"
-            )
+        if not measure_only:
+            try:
+                free = shutil.disk_usage(nearest_existing_directory(destination.parent)).free
+            except OSError as error:
+                raise ProcessingError(f"cannot check free space for {destination}: {error}") from error
+            if free < job.estimate:
+                raise ProcessingError(
+                    f"destination space changed before starting {source}: "
+                    f"need at least {job.estimate} bytes, have {free}"
+                )
 
         probe = parse_probe(source)
         tracks = audio_tracks(probe)
@@ -1326,6 +1636,61 @@ def process_job(
             if args.skip_no_audio:
                 report(f"skip (no audio tracks): {source}")
                 return make_result(source, destination, "skipped-no-audio", tracks=[])
+            lock_transferred = True
+            return PreparedJob(job, probe, tracks, [], None, lock_path)
+
+        layout_error = audio_stream_layout_error(tracks)
+        if layout_error:
+            raise ProcessingError(f"{source}: {layout_error}")
+        configured_format = MUXERS.get(destination.suffix.lower())
+        family = configured_format[1] if configured_format is not None else None
+        decisions = make_decisions(source, tracks, args, family, cache)
+        normalized_decisions = [decision for decision in decisions if decision["normalize"]]
+        muxer = None
+        if normalized_decisions:
+            muxer, family = choose_target_format(destination)
+            validate_copy_compatibility(probe, family, source)
+        lock_transferred = True
+        return PreparedJob(job, probe, tracks, decisions, muxer, lock_path)
+    except ProcessingError as error:
+        detail = f"vidnorm: FAILED: {source}: {error}"
+        if error.stderr_tail:
+            detail += f"\n{error.stderr_tail}"
+        report(detail, error=True)
+        return make_result(source, destination, "failed", error=str(error), ffmpeg_error_tail=error.stderr_tail)
+    except OSError as error:
+        report(f"vidnorm: FAILED: {source}: {error}", error=True)
+        return make_result(source, destination, "failed", error=str(error), ffmpeg_error_tail="")
+    finally:
+        if lock_path is not None and not lock_transferred:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            unregister_cleanup_path(lock_path)
+
+
+def encode_prepared_job(
+    prepared: PreparedJob,
+    args: argparse.Namespace,
+    scratch: ScratchManager,
+    use_tmpfs: bool,
+) -> dict[str, Any]:
+    job = prepared.job
+    source = job.source
+    destination = job.destination
+    tracks = prepared.tracks
+    decisions = prepared.decisions
+    probe = prepared.probe
+    muxer = prepared.muxer
+    lock_path = prepared.lock_path
+    staged_path: Path | None = None
+    part_path: Path | None = None
+    reserved = use_tmpfs
+    try:
+        if STOP_REQUESTED.is_set():
+            return make_result(source, destination, "cancelled")
+        if not tracks:
             report(f"warning: {source.name} has no audio tracks; copying unchanged")
             if use_tmpfs:
                 staged_path = scratch.path_for(destination)
@@ -1338,12 +1703,6 @@ def process_job(
             report(f"copied unchanged: {destination}")
             return make_result(source, destination, "copied-no-audio", tracks=[])
 
-        layout_error = audio_stream_layout_error(tracks)
-        if layout_error:
-            raise ProcessingError(f"{source}: {layout_error}")
-        configured_format = MUXERS.get(destination.suffix.lower())
-        family = configured_format[1] if configured_format is not None else None
-        decisions = make_decisions(source, tracks, args, family)
         normalized_decisions = [decision for decision in decisions if decision["normalize"]]
         if not normalized_decisions:
             report(f"no measurable audio tracks: copying streams unchanged from {source.name}")
@@ -1352,17 +1711,16 @@ def process_job(
                 staged_path = scratch.path_for(destination)
             else:
                 staged_path = part_path
+        elif use_tmpfs:
+            staged_path = scratch.path_for(destination)
+            part_path = hidden_part_path(destination)
         else:
-            muxer, family = choose_target_format(destination)
-            validate_copy_compatibility(probe, family, source)
-            if use_tmpfs:
-                staged_path = scratch.path_for(destination)
-                part_path = hidden_part_path(destination)
-            else:
-                part_path = hidden_part_path(destination)
-                staged_path = part_path
+            part_path = hidden_part_path(destination)
+            staged_path = part_path
 
         if normalized_decisions:
+            if muxer is None:
+                raise ProcessingError(f"no output muxer is configured for {destination.suffix or 'extensionless'} files")
             command = build_apply_command(
                 source, staged_path, tracks, decisions, muxer
             )
@@ -1372,15 +1730,16 @@ def process_job(
             if return_code != 0:
                 raise ProcessingError(f"ffmpeg normalization failed for {source}", stderr_tail(stderr))
             applied_objects = extract_loudnorm_objects(stderr)
-            if len(applied_objects) != len(normalized_decisions):
+            dynamic_decisions = [decision for decision in normalized_decisions if decision["mode"] == "dynamic"]
+            if len(applied_objects) != len(dynamic_decisions):
                 raise ProcessingError(
                     f"ffmpeg returned {len(applied_objects)} loudnorm results for "
-                    f"{len(normalized_decisions)} normalized tracks in {source}",
+                    f"{len(dynamic_decisions)} dynamic tracks in {source}",
                     stderr_tail(stderr),
                 )
             remaining_objects = list(enumerate(applied_objects))
             matched_objects: list[dict[str, str]] = []
-            for decision in normalized_decisions:
+            for decision in dynamic_decisions:
                 measured = decision["measurement"]
                 best_position = 0
                 best_score = math.inf
@@ -1405,14 +1764,26 @@ def process_job(
                         best_score = score
                 _object_index, applied = remaining_objects.pop(best_position)
                 matched_objects.append(applied)
-            applied_objects = matched_objects
             applied_by_audio_index: dict[int, dict[str, str]] = {}
-            for decision, applied in zip(normalized_decisions, applied_objects):
+            for decision, applied in zip(dynamic_decisions, matched_objects):
                 decision["applied"] = applied
-            applied_iterator = iter(applied_objects)
             for track, decision in zip(tracks, decisions):
                 if decision["normalize"]:
-                    applied_by_audio_index[track.audio_index] = next(applied_iterator)
+                    if decision["mode"] == "linear":
+                        applied = {
+                            "normalization_type": "linear",
+                            "output_i": str(args.target_i),
+                            "output_tp": str(min(
+                                float(decision["target_tp"]),
+                                decision["predicted_tp"] if decision["predicted_tp"] is not None else float(decision["target_tp"]),
+                            )),
+                            "output_lra": str(decision["measurement"].number("input_lra") or 0.0),
+                        }
+                        decision["applied"] = applied
+                        applied_by_audio_index[track.audio_index] = applied
+                    else:
+                        applied = decision["applied"]
+                        applied_by_audio_index[track.audio_index] = applied
             if staged_path != part_path:
                 copy_to_part(staged_path, part_path, source)
             else:
@@ -1526,6 +1897,7 @@ def run_jobs(
     jobs: list[Job],
     args: argparse.Namespace,
     scratch: ScratchManager,
+    cache: MeasurementCache,
     global_limit: int,
     per_device: dict[tuple[str, ...], int],
 ) -> list[dict[str, Any]]:
@@ -1538,43 +1910,113 @@ def run_jobs(
         if job.space_error:
             report(f"vidnorm: FAILED: {job.source}: {job.space_error}", error=True)
 
-    active: dict[concurrent.futures.Future[dict[str, Any]], tuple[Job, bool]] = {}
-    active_devices: dict[tuple[str, ...], int] = {}
+    measuring: dict[concurrent.futures.Future[PreparedJob | dict[str, Any]], tuple[Job, set[tuple[str, ...]]]] = {}
+    encoding: dict[concurrent.futures.Future[dict[str, Any]], tuple[PreparedJob, set[tuple[str, ...]]]] = {}
+    ready: deque[PreparedJob] = deque()
+    active_devices: Counter[tuple[str, ...]] = Counter()
     worker_count = min(global_limit, max(1, len(pending)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
-        while pending or active:
+    measure_only = args.measure_only
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as measure_executor, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as encode_executor:
+        while pending or measuring or ready or encoding:
             made_progress = True
-            while pending and len(active) < global_limit and made_progress and not STOP_REQUESTED.is_set():
+            while ready and len(encoding) < global_limit and made_progress and not STOP_REQUESTED.is_set():
                 made_progress = False
-                for index, job in enumerate(pending):
-                    if any(active_devices.get(key, 0) >= per_device.get(key, global_limit) for key in job.device_keys):
+                for index, prepared in enumerate(ready):
+                    device_keys = prepared.job.device_keys
+                    if any(active_devices[key] >= per_device.get(key, global_limit) for key in device_keys):
                         continue
-                    pending.pop(index)
                     use_tmpfs = (
-                        job.destination_rotational is not False
-                        and scratch.reserve(job.estimate)
+                        prepared.job.destination_rotational is not False
+                        and scratch.reserve(prepared.job.estimate)
                     )
-                    future = executor.submit(process_job, job, args, scratch, use_tmpfs)
-                    active[future] = (job, use_tmpfs)
-                    for key in job.device_keys:
-                        active_devices[key] = active_devices.get(key, 0) + 1
+                    del ready[index]
+                    future = encode_executor.submit(
+                        encode_prepared_job, prepared, args, scratch, use_tmpfs
+                    )
+                    encoding[future] = (prepared, device_keys)
+                    for key in device_keys:
+                        active_devices[key] += 1
                     made_progress = True
                     break
-            if active:
+            while (
+                not measure_only
+                and pending
+                and len(measuring) < global_limit
+                and len(measuring) + len(ready) < 2
+                and made_progress
+                and not STOP_REQUESTED.is_set()
+            ) or (
+                measure_only
+                and pending
+                and len(measuring) < global_limit
+                and made_progress
+                and not STOP_REQUESTED.is_set()
+            ):
+                made_progress = False
+                for index, job in enumerate(pending):
+                    measurement_devices = {job.source_device}
+                    if any(active_devices[key] >= per_device.get(key, global_limit) for key in measurement_devices):
+                        continue
+                    pending.pop(index)
+                    future = measure_executor.submit(
+                        process_job, job, args, cache, measure_only=measure_only
+                    )
+                    measuring[future] = (job, measurement_devices)
+                    for key in measurement_devices:
+                        active_devices[key] += 1
+                    made_progress = True
+                    break
+            if measuring or encoding:
                 completed, _ = concurrent.futures.wait(
-                    active, return_when=concurrent.futures.FIRST_COMPLETED
+                    (*measuring, *encoding), return_when=concurrent.futures.FIRST_COMPLETED
                 )
                 for future in completed:
-                    job, _use_tmpfs = active.pop(future)
-                    for key in job.device_keys:
-                        active_devices[key] = max(0, active_devices.get(key, 0) - 1)
-                    try:
-                        reports_by_job[job.source] = future.result()
-                    except Exception as error:
-                        report(f"vidnorm: unexpected worker failure for {job.source}: {error}", error=True)
-                        reports_by_job[job.source] = make_result(
-                            job.source, job.destination, "failed", error=str(error), ffmpeg_error_tail=""
-                        )
+                    if future in measuring:
+                        job, device_keys = measuring.pop(future)
+                        for key in device_keys:
+                            active_devices[key] = max(0, active_devices[key] - 1)
+                        try:
+                            prepared_or_result = future.result()
+                            if isinstance(prepared_or_result, PreparedJob):
+                                if measure_only:
+                                    track_data = [
+                                        {
+                                            "audio_index": track.audio_index,
+                                            "stream_index": track.stream_index,
+                                            "measurement": decision["measurement"].values,
+                                            "mode": decision["mode"],
+                                            "cached": decision.get("cache_hit", False),
+                                        }
+                                        for track, decision in zip(prepared_or_result.tracks, prepared_or_result.decisions)
+                                    ]
+                                    reports_by_job[job.source] = make_result(
+                                        job.source, job.destination, "measured", tracks=track_data
+                                    )
+                                else:
+                                    ready.append(prepared_or_result)
+                            else:
+                                reports_by_job[job.source] = prepared_or_result
+                        except Exception as error:
+                            report(f"vidnorm: unexpected worker failure for {job.source}: {error}", error=True)
+                            reports_by_job[job.source] = make_result(
+                                job.source, job.destination, "failed", error=str(error), ffmpeg_error_tail=""
+                            )
+                    else:
+                        prepared, device_keys = encoding.pop(future)
+                        for key in device_keys:
+                            active_devices[key] = max(0, active_devices[key] - 1)
+                        try:
+                            reports_by_job[prepared.job.source] = future.result()
+                        except Exception as error:
+                            report(f"vidnorm: unexpected worker failure for {prepared.job.source}: {error}", error=True)
+                            reports_by_job[prepared.job.source] = make_result(
+                                prepared.job.source,
+                                prepared.job.destination,
+                                "failed",
+                                error=str(error),
+                                ffmpeg_error_tail="",
+                            )
             elif pending:
                 for job in pending:
                     reports_by_job[job.source] = make_result(
@@ -1604,6 +2046,11 @@ def write_json_report(path: Path, report_data: dict[str, Any]) -> None:
         raise
 
 
+def measurement_cache_path() -> Path:
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return cache_root / "vidnorm" / "measurements.sqlite3"
+
+
 def main() -> int:
     parser = make_parser()
     args = parser.parse_args()
@@ -1625,14 +2072,15 @@ def main() -> int:
     if not jobs:
         return 1 if discovery_issues else 0
     for job in jobs:
-        if job.destination.exists() and not args.force:
+        if not args.measure_only and job.destination.exists() and not args.force:
             report(f"skip (output exists): {job.destination}")
     skipped_jobs = [
         job for job in jobs
-        if job.destination.exists() and not args.force
+        if not args.measure_only and job.destination.exists() and not args.force
     ]
     runnable_jobs = [job for job in jobs if job not in skipped_jobs]
-    prepare_space_checks(runnable_jobs, force=args.force)
+    if not args.measure_only:
+        prepare_space_checks(runnable_jobs, force=args.force)
     global_limit, per_device = device_limits(runnable_jobs or jobs, args)
     scratch_directory, scratch_budget = choose_tmpfs_directory(args.temp_dir)
     if args.verbose:
@@ -1648,13 +2096,21 @@ def main() -> int:
         failed = bool(discovery_issues) or any(item["status"] == "failed" for item in results)
         return 1 if failed else 0
 
+    try:
+        cache = MeasurementCache(measurement_cache_path())
+        if args.remeasure:
+            cache.clear()
+    except (OSError, sqlite3.Error) as error:
+        report(f"normalize-video.py: cannot open measurement cache: {error}", error=True)
+        return 1
+
     if not runnable_jobs:
         results: list[dict[str, Any]] = [
             make_result(job.source, job.destination, "skipped-existing") for job in jobs
         ]
     else:
         scratch = ScratchManager(scratch_directory, scratch_budget)
-        results = run_jobs(runnable_jobs, args, scratch, global_limit, per_device)
+        results = run_jobs(runnable_jobs, args, scratch, cache, global_limit, per_device)
         skipped = [
             make_result(job.source, job.destination, "skipped-existing")
             for job in skipped_jobs
@@ -1675,7 +2131,9 @@ def main() -> int:
                 "target_tp": args.target_tp,
                 "target_lra": args.target_lra,
                 "range_threshold": args.range_threshold,
+                "tp_margin": args.tp_margin,
                 "mode": args.mode,
+                "measure_only": args.measure_only,
                 "results": results,
                 "discovery_errors": discovery_issues,
             })

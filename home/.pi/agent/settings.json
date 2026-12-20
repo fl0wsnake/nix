@@ -9,8 +9,7 @@
   "tuiMode": "regular",
   "packages": [
     "npm:pi-toggle-skills",
-    "npm:pi-web-access",
-    "npm:pi-ask-user"
+    "npm:pi-web-access"
   ],
   "enabledModels": [
     "deepseek-flash"
