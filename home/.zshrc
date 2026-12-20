@@ -58,6 +58,7 @@ alias cx1='export CODEX_HOME="$HOME/.codex-profile/cx1"; codex-profile'
 alias cx2='export CODEX_HOME="$HOME/.codex-profile/cx2"; codex-profile'
 alias cx3='export CODEX_HOME="$HOME/.codex-profile/cx3"; codex-profile'
 alias cx="codex-profile"
+alias cxp='codex-profile app-server daemon start && codex remote-control pair'
 alias cxr="codex-resume-any"
 alias d=dict
 alias dd='nix why-depends /run/current-system nixpkgs#'

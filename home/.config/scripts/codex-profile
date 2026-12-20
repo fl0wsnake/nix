@@ -12,7 +12,9 @@ CODEX_HOME_SHARED="$HOME/.codex"
 mkdir -p "$CODEX_HOME"
 chmod 700 "$CODEX_HOME"
 for file_shared in "$CODEX_HOME_SHARED"/*; do
-  [[ "${file_shared##*/}" == auth.json ]] && continue
+  case "${file_shared##*/}" in
+  auth.json | app-server-daemon | app-server-control) continue ;;
+  esac
   file_link="$CODEX_HOME/${file_shared##*/}"
   [[ "$file_link" -ef "$file_shared" ]] || ln -sfn "$file_shared" "$file_link"
 done
