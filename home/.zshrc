@@ -92,6 +92,8 @@ alias gca='git commit --amend --no-edit'
 alias gcl='git clone --recurse-submodules -j8'
 alias gcle="git clean -fd"
 alias gd='git diff HEAD'
+alias gdn='gdnp HEAD'
+alias gdns='gdnp --staged'
 alias gds='git diff --staged'
 alias gfr='git fetch --refetch'
 alias ggu='git remote get-url origin'
@@ -205,6 +207,7 @@ bindkey '^[[1;5C' forward-word  # right
 bindkey '^[[1;5D' backward-word # left
 bindkey '^?' backward-delete-char
 
+gdnp() { git --no-pager diff --color=always "$@" | delta --paging=never }
 di() { for arg in $@; do nix profile add nixpkgs#$arg; done }
 ds() { unbuffer nix-search -d "$@" | less }
 mt() { mkdir -p "$(dirname "$1")" && touch "$1" && xdg-open "$1"}

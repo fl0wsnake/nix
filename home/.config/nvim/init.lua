@@ -44,22 +44,6 @@ vim.api.nvim_create_autocmd("FocusLost",
 require('run')
 vim.keymap.set("", "<leader>x", Run)
 
--- vim.keymap.set({ "", 'i' }, "<C-q>", function() vim.cmd('q') end)
--- chromium-like tabs
-vim.api.nvim_create_autocmd("TabLeave", {
-  callback = function()
-    prev_tab = vim.api.nvim_get_current_tabpage()
-  end,
-})
-vim.keymap.set({ "", "i" }, "<C-q>", function()
-  local target = prev_tab
-  vim.cmd("q")
-  if target and vim.api.nvim_tabpage_is_valid(target) then
-    vim.api.nvim_set_current_tabpage(target)
-  end
-  prev_tab = nil
-end)
-
 require("tabline")
 vim.o.tabline = "%!v:lua.MyTabLine()"
 
@@ -179,29 +163,7 @@ vim.api.nvim_create_autocmd("BufEnter", { -- Uniquely distunguish [No Name] buff
 --- TABS
 vim.keymap.set({ "", 'i' }, "<C-q>", function() vim.cmd('q') end)
 vim.keymap.set({ "", 'i' }, "<C-S-q>", function() vim.cmd('tabclose') end)
--- Chromium-like close
-local tab_prev = nil
-local tab_prev_should_use = false
-vim.api.nvim_create_autocmd("TabLeave", {
-  callback = function()
-    tab_prev = vim.api.nvim_get_current_tabpage()
-    tab_prev_should_use = false
-  end,
-})
-vim.keymap.set({ "", "i" }, "<C-q>", function()
-  local tab_prev_local = tab_prev
-  local tab_prev_should_use_local = tab_prev_should_use
-  vim.cmd("q")
-  if tab_prev_should_use_local and tab_prev_local and vim.api.nvim_tabpage_is_valid(tab_prev_local) then
-    vim.api.nvim_set_current_tabpage(tab_prev_local)
-  end
-  tab_prev = nil
-end)
-vim.api.nvim_create_autocmd("TabNewEntered", {
-  callback = function()
-    tab_prev_should_use = true
-  end
-})
+vim.keymap.set({ "", "i" }, "<C-q>", require('tab_prev_use'))
 vim.keymap.set({ '', 'i' }, '<C-t>', function()
   vim.cmd('tab split')
 end)
