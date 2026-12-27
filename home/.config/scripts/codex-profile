@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+### Register each new CODEX_HOME as dir filled with symlinks to files in the default folder.
+### Change CWD to project dir.
+
 shopt -s nullglob
 set -euo pipefail
 
@@ -19,4 +22,5 @@ for file_shared in "$CODEX_HOME_SHARED"/*; do
   [[ "$file_link" -ef "$file_shared" ]] || ln -sfn "$file_shared" "$file_link"
 done
 
-exec codex "$@"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || root=.
+exec codex -C "$root" "$@"
