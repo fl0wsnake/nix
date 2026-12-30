@@ -3,7 +3,7 @@
   "theme": "dark",
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-flash",
-  "defaultThinkingLevel": "high",
+  "defaultThinkingLevel": "low",
   "outputPad": 0,
   "showHardwareCursor": false,
   "tuiMode": "regular",

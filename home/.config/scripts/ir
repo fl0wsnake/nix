@@ -1,0 +1,17 @@
+#!/bin/sh
+
+### Inotify Run
+
+run() {
+  if zsh -c 'setopt aliases; . ~/.config/zsh/aliases; eval "$@"' ir "${@}"; then
+    printf '\e[32m%.s─' $(seq 1 $COLUMNS)
+  else
+    printf '\e[31m%.s─' $(seq 1 $COLUMNS)
+  fi
+}
+
+run "$@"
+while inotifywait -rqe MODIFY . >/dev/null; do
+  pkill "${@}" 2>/dev/null
+  run "$@"
+done

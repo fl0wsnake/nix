@@ -205,17 +205,16 @@ vim.api.nvim_create_autocmd("FileType", { pattern = "man", callback = function()
 vim.cmd('command! Wiki e $WIKI/index.md')
 vim.keymap.set('', "<leader>bN", function() vim.cmd('e ~/.config/nnn/config') end)
 vim.keymap.set('', "<leader>bW", function() vim.cmd('e ~/WS') end)
-vim.keymap.set('', "<leader>bZ", function() vim.cmd('e ~/.cache/zig') end)
 vim.keymap.set('', "<leader>ba", function() vim.cmd('e $HOME/.agents/AGENTS.md') end)
 vim.keymap.set('', "<leader>bd", function() vim.cmd('e $RICE/nixos/configuration.nix') end)
 vim.keymap.set('', "<leader>bn", function() vim.cmd('e ~/.config/nvim/init.lua') end)
 vim.keymap.set('', "<leader>bs", function() vim.cmd('e ~/.config/sway/config') end)
 vim.keymap.set('', "<leader>bw", function() vim.cmd('Wiki') end)
-vim.keymap.set('', "<leader>bz",
-  function() if os.getenv('ZDOTDIR') then vim.cmd('e $ZDOTDIR/.zshrc') else vim.cmd('e ~/.zshrc') end end)
 vim.keymap.set('', "<leader>bt", function() vim.cmd('e $PROFILE_TRANSIENT') end)
 vim.keymap.set('', '<leader>bl', function() vim.cmd('e ~/.local/share/nvim/lazy') end)
 vim.keymap.set('', '<leader>bp', function() vim.cmd('e ~/.profile') end)
+vim.keymap.set('', "<leader>bZ", function() vim.cmd('e ~/.zshrc') end)
+vim.keymap.set('', "<leader>bz", function() vim.cmd('e ~/.config/zsh/aliases') end)
 
 vim.keymap.set('', '<leader>l',
   function() vim.cmd('h lspconfig-all | on') end, -- function() vim.cmd('h lspconfig-all | on | tabe | exe "e" stdpath("data") .. "/lazy/none-ls.nvim/doc/BUILTINS.md"') end,

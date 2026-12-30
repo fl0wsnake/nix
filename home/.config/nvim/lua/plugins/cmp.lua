@@ -92,5 +92,21 @@ return {
         end, { 'i', 's' }),
       }),
     }
+    local cmp_buffer_index_cleanup = vim.api.nvim_create_augroup('cmp_buffer_index_cleanup', { clear = true })
+    vim.api.nvim_create_autocmd('BufHidden', {
+      group = cmp_buffer_index_cleanup,
+      callback = function(args)
+        -- Fix cmp-buffer hoarding word indexes from hidden buffers, rebuild on bufload instead. May fix cumulative lag.
+        for _, cmp_source in pairs(cmp.get_registered_sources()) do
+          if cmp_source.name == 'buffer' then
+            local indexed_buffer = cmp_source.source.buffers[args.buf]
+            if indexed_buffer then
+              indexed_buffer:close()
+            end
+            return
+          end
+        end
+      end,
+    })
   end
 }
