@@ -19,3 +19,5 @@
   log = less -+F
   show = delta
   diff = delta
+[delta]
+  hunk-header-style = file line-number syntax

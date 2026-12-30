@@ -129,7 +129,6 @@ bindsym $mod+Ctrl+j resize grow height 50px
 bindsym $mod+Ctrl+k resize shrink height 50px
 bindsym $mod+Ctrl+l resize grow width 50px
 
-
 floating_modifier $mod normal
 
 # Reload the configuration file
