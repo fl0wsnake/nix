@@ -63,9 +63,9 @@ paths=(
   ~/.local/share/applications
   ~/.local/share/lf/marks
   ~/.npmrc
-  ~/.pi/agent/agents # pi-permission-system plugin
   ~/.pi/agent/auth.json
   ~/.pi/agent/extensions
+  ~/.pi/agent/keybindings.json
   ~/.pi/agent/models.json          # for model configs absent in default
   ~/.pi/agent/pi-permissions.jsonc # pi-permission-system plugin
   ~/.pi/agent/settings.json        # must
