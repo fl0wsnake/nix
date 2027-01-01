@@ -42,7 +42,7 @@ alias df='df -h'
 alias diff='diff -r'
 alias dl='nix profile list | grep'
 alias dq='nix-env -qaP | grep'
-alias dr="sudo nixos-rebuild switch --upgrade"
+alias dr="sudo nixos-rebuild switch"
 alias drb="dr && reboot"
 alias drs="dr && shutdown now"
 alias dru="(cd ~/.config/nixos-rice/nixos && nix flake update stable && nix flake update nixpkgs-unstable && sudo nixos-rebuild switch --upgrade)"
@@ -74,6 +74,7 @@ alias gi='git init'
 alias gjj="git for-each-ref --format='delete %(refname)' refs/jj/ | git update-ref --stdin"
 alias gl="git log --graph --oneline --date-order --color=always --all --reflog"
 alias glp='git -c pager.log=delta log -p --'
+alias gm='git merge --no-ff'
 alias gma='git merge --abort'
 alias gms='git merge --squash'
 alias gop='xdg-open $(git remote get-url origin)'
@@ -103,6 +104,7 @@ alias gwm='git switch --merge'
 alias hi="$EDITOR $HISTFILE"
 alias jcl='journalctl --since today --reverse'
 alias jr='just run'
+alias jwt='just watch-test'
 alias kat='killall -15 -r'
 alias lc='losslesscut'
 alias lg='lazygit'

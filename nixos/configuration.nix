@@ -416,6 +416,7 @@ in
     gopls
     lua5_1
     cargo
+    cargo-binstall
     rustc
     eww
     sysstat
@@ -437,7 +438,7 @@ in
     libva
     vlc-bittorrent
     ### SOCIAL
-    unstable.viber
+    # viber # AGENT: add viber
     ayugram-desktop # if breaks use nixpkgs#tdl
     zapzap
     ### HARDWARE

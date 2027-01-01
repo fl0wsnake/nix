@@ -22,5 +22,11 @@ return {
       vim.keymap.set('', '<a-cr>', '<Plug>(GitGutterNextHunk)')
     end,
   },
+  {
+    'https://github.com/CoreyKaylor/diffbandit',
+    init = function()
+
+    end
+  },
   -- `diffview` conflicts with `gitgutter`. Diffview manually emits BufFilePre for panel buffers, and gitgutter assumes all rename events pair in one global sequence.
 }

@@ -70,7 +70,7 @@ seat * hide_cursor when-typing enable
 # input type:keyboard { # sets layout for many more inputs
 input "1:1:AT_Translated_Set_2_keyboard" {
   repeat_delay 225
-  repeat_rate 20
+  repeat_rate 25
   xkb_layout 'us,ua'
   # xkb_options 'grp:win_space_toggle,caps:ctrl_modifier'
   xkb_options 'grp:caps_toggle,grp:win_space_toggle,grp_led:caps'
